@@ -274,3 +274,14 @@ _api/
 
 #while running go tests inside the go-sdk, it can generate log files for dags, ignore all logs
 go-sdk/**/*.log
+
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+credentials.json
+service-account.json
+gha-creds-*.json
+id_rsa
+id_ed25519
+private.pem
