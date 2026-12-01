@@ -19,8 +19,12 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import json
+import warnings
+from collections.abc import Sequence
 
+from airflow.exceptions import AirflowProviderDeprecationWarning
+from airflow.providers.common.compat.sdk import conf
 from airflow.providers.hashicorp._internal_client.vault_client import _VaultClient
 from airflow.secrets import BaseSecretsBackend
 from airflow.utils.log.logging_mixin import LoggingMixin
@@ -46,15 +50,23 @@ class VaultBackend(BaseSecretsBackend, LoggingMixin):
     would be accessible if you provide ``{"connections_path": "connections"}`` and request
     conn_id ``smtp_default``.
 
-    :param connections_path: Specifies the path of the secret to read to get Connections.
+    :param connections_path: Specifies the path(s) of the secret to read to get Connections. Accepts a
+        single path or a list of paths, tried in order until a secret is found.
         (default: 'connections'). If set to None (null), requests for connections will not be sent to Vault.
-    :param variables_path: Specifies the path of the secret to read to get Variable.
+    :param variables_path: Specifies the path(s) of the secret to read to get Variable. Accepts a
+        single path or a list of paths, tried in order until a secret is found.
         (default: 'variables'). If set to None (null), requests for variables will not be sent to Vault.
-    :param config_path: Specifies the path of the secret to read Airflow Configurations
+    :param config_path: Specifies the path(s) of the secret to read Airflow Configurations. Accepts a
+        single path or a list of paths, tried in order until a secret is found.
         (default: 'config'). If set to None (null), requests for configurations will not be sent to Vault.
+    :param use_team_secrets_path: Flag to enable team scoped secret retrieval from {base_path}/{team_name}/{key}
+        in multi team deployments. (default: true)
+    :param global_secrets_path: (Deprecated) Path appended as an extra fallback entry to
+        ``connections_path``, ``variables_path``, and ``config_path``. (default: No prefix) Use a list of
+        paths in those parameters instead, e.g. ``["connections/team1", "connections/common"]``.
     :param url: Base URL for the Vault instance being addressed.
     :param auth_type: Authentication Type for Vault. Default is ``token``. Available values are:
-        ('approle', 'aws_iam', 'azure', 'github', 'gcp', 'kubernetes', 'ldap', 'radius', 'token', 'userpass')
+        ('approle', 'aws_iam', 'azure', 'github', 'gcp', 'jwt', 'kubernetes', 'ldap', 'radius', 'token', 'userpass')
     :param auth_mount_point: It can be used to define mount_point for authentication chosen
           Default depends on the authentication method used.
     :param mount_point: The "path" the secret engine was mounted on. Default is "secret". Note that
@@ -70,7 +82,7 @@ class VaultBackend(BaseSecretsBackend, LoggingMixin):
     :param password: Password for Authentication (for ``ldap`` and ``userpass`` auth_type).
     :param key_id: Key ID for Authentication (for ``aws_iam`` and ''azure`` auth_type).
     :param secret_id: Secret ID for Authentication (for ``approle``, ``aws_iam`` and ``azure`` auth_types).
-    :param role_id: Role ID for Authentication (for ``approle``, ``aws_iam`` auth_types).
+    :param role_id: Role ID for Authentication (for ``approle``, ``aws_iam`` and ``gcp`` auth_types).
     :param assume_role_kwargs: AWS assume role param.
         See AWS STS Docs:
         https://boto3.amazonaws.com/v1/documentation/api/latest/reference/services/sts/client/assume_role.html
@@ -89,13 +101,18 @@ class VaultBackend(BaseSecretsBackend, LoggingMixin):
     :param radius_host: Host for radius (for ``radius`` auth_type).
     :param radius_secret: Secret for radius (for ``radius`` auth_type).
     :param radius_port: Port for radius (for ``radius`` auth_type).
+    :param jwt_role: Role for Authentication (for ``jwt`` auth_type).
+    :param jwt_token: JWT token for Authentication (for ``jwt`` auth_type).
+    :param jwt_token_path: Path to file containing JWT token for Authentication (for ``jwt`` auth_type).
     """
 
     def __init__(
         self,
-        connections_path: str | None = "connections",
-        variables_path: str | None = "variables",
-        config_path: str | None = "config",
+        connections_path: str | Sequence[str] | None = "connections",
+        variables_path: str | Sequence[str] | None = "variables",
+        config_path: str | Sequence[str] | None = "config",
+        use_team_secrets_path: bool = True,
+        global_secrets_path: str | None = None,
         url: str | None = None,
         auth_type: str = "token",
         auth_mount_point: str | None = None,
@@ -120,12 +137,29 @@ class VaultBackend(BaseSecretsBackend, LoggingMixin):
         radius_host: str | None = None,
         radius_secret: str | None = None,
         radius_port: int | None = None,
+        jwt_role: str | None = None,
+        jwt_token: str | None = None,
+        jwt_token_path: str | None = None,
         **kwargs,
     ):
         super().__init__()
-        self.connections_path = connections_path.rstrip("/") if connections_path is not None else None
-        self.variables_path = variables_path.rstrip("/") if variables_path is not None else None
-        self.config_path = config_path.rstrip("/") if config_path is not None else None
+        self.connections_path = self._normalize_paths(connections_path)
+        self.variables_path = self._normalize_paths(variables_path)
+        self.config_path = self._normalize_paths(config_path)
+        self.use_team_secrets_path = use_team_secrets_path
+        if global_secrets_path is not None:
+            warnings.warn(
+                "The `global_secrets_path` parameter is deprecated and will be removed in a future "
+                "release. Provide a list of fallback paths to `connections_path`, `variables_path`, "
+                'and `config_path` instead, e.g. `connections_path=["connections/foobar", "connections/common"]`.',
+                AirflowProviderDeprecationWarning,
+                stacklevel=2,
+            )
+            global_secrets_path = global_secrets_path.rstrip("/")
+            self.connections_path = self._append_path(self.connections_path, global_secrets_path)
+            self.variables_path = self._append_path(self.variables_path, global_secrets_path)
+            self.config_path = self._append_path(self.config_path, global_secrets_path)
+
         self.mount_point = mount_point
         self.kv_engine_version = kv_engine_version
         self.vault_client = _VaultClient(
@@ -153,8 +187,36 @@ class VaultBackend(BaseSecretsBackend, LoggingMixin):
             radius_host=radius_host,
             radius_secret=radius_secret,
             radius_port=radius_port,
+            jwt_role=jwt_role,
+            jwt_token=jwt_token,
+            jwt_token_path=jwt_token_path,
             **kwargs,
         )
+
+    @staticmethod
+    def _normalize_paths(paths: str | Sequence[str] | None) -> list[str] | None:
+        """
+        Normalize a single path or a sequence of paths into a list, stripping trailing slashes.
+
+        :param paths: Paths to normalize.
+        :return: Normalized paths.
+        """
+        if paths is None:
+            return None
+        if isinstance(paths, str):
+            paths = [paths]
+        return [path.rstrip("/") for path in paths]
+
+    @staticmethod
+    def _append_path(paths: list[str] | None, path: str) -> list[str]:
+        """
+        Append a path into a list (which could be None).
+
+        :param paths: List of paths to append to.
+        :param path: Path to append.
+        :return: Resulting list of paths.
+        """
+        return [*(paths or []), path]
 
     def _parse_path(self, secret_path: str) -> tuple[str | None, str | None]:
         if not self.mount_point:
@@ -164,84 +226,141 @@ class VaultBackend(BaseSecretsBackend, LoggingMixin):
             return split_secret_path[0], split_secret_path[1]
         return "", secret_path
 
-    def get_response(self, conn_id: str) -> dict | None:
-        """
-        Get data from Vault.
+    def _get_secret_with_base(self, base_path: str | None, key: str) -> dict | None:
+        """Resolve mount and base path, then fetch the secret from Vault."""
+        mount_point, key_part = self._parse_path(key)
 
-        :return: The data from the Vault path if exists
-        """
-        mount_point, conn_key = self._parse_path(conn_id)
-        if self.connections_path is None or conn_key is None:
+        if base_path is None or key_part is None:
             return None
-        if self.connections_path == "":
-            secret_path = conn_key
+
+        if base_path == "":
+            secret_path = key_part
         else:
-            secret_path = self.build_path(self.connections_path, conn_key)
+            secret_path = self.build_path(base_path, key_part)
+
         return self.vault_client.get_secret(
             secret_path=(mount_point + "/" if mount_point else "") + secret_path
         )
 
-    # Make sure connection is imported this way for type checking, otherwise when importing
-    # the backend it will get a circular dependency and fail
-    if TYPE_CHECKING:
-        from airflow.models.connection import Connection
-
-    def get_connection(self, conn_id: str) -> Connection | None:
+    def _names_a_team_namespace(self, key: str, team_name: str | None) -> bool:
         """
-        Get connection from Vault as secret.
+        Whether a lookup of ``key`` with no team could resolve a team's secret.
 
-        Prioritize conn_uri if exists, if not fall back to normal Connection creation.
+        In multi-team mode with team-scoped paths, a team's secrets sit under
+        ``{base_path}/{team_name}/{key}`` while a caller with no team reads ``{base_path}/{key}``.
+        A key whose path part itself contains ``/`` therefore reaches into a team's namespace: the
+        key ``team1/db_password`` read with no team resolves ``{base_path}/team1/db_password``. Such a
+        key is refused for a caller with no team.
 
-        :return: A Connection object constructed from Vault data
+        A caller with a team never reaches outside ``{base_path}/{team_name}``, and outside
+        multi-team mode, or with ``use_team_secrets_path=False``, there are no team namespaces to
+        reach. The key is never parsed to work out *which* team it names, because it cannot be:
+        nothing distinguishes a nested key in the shared namespace from one naming a team.
         """
-        # The Connection needs to be locally imported because otherwise we get into cyclic import
-        # problems when instantiating the backend during configuration
-        from airflow.models.connection import Connection
+        if team_name is not None or not self.use_team_secrets_path:
+            return False
+        if not conf.getboolean("core", "multi_team", fallback=False):
+            return False
+        _, key_part = self._parse_path(key)
+        if key_part is None or "/" not in key_part:
+            return False
+        self.log.warning(
+            "Secret id %r contains '/' and is looked up with no team. In multi-team mode it can "
+            "resolve a team's secret under the base path, so it is not looked up. Returning None.",
+            key,
+        )
+        return True
 
-        response = self.get_response(conn_id)
+    def _get_secret(self, base_paths: list[str] | None, team_name: str | None, key: str):
+        """
+        Get a secret, trying each of ``base_paths`` in order until one yields a value.
+
+        If multi team is enabled and a team name is given, check {base_path}/{team_name}/{key}.
+        Otherwise, check {base_path}/{key}.
+
+        :param base_paths: Base paths to try, in order.
+        :param team_name: Team name associated to the task trying to access the secret (if any).
+        :param key: Secret key.
+        """
+        if not base_paths or self._names_a_team_namespace(key, team_name):
+            return None
+        multi_team_enabled = conf.getboolean("core", "multi_team", fallback=False)
+        for base_path in base_paths:
+            if multi_team_enabled and self.use_team_secrets_path and team_name is not None:
+                path_ = self.build_path(base_path, team_name)
+            else:
+                path_ = base_path
+
+            response = self._get_secret_with_base(path_, key)
+            if response is not None:
+                return response
+
+        return None
+
+    def get_conn_value(self, conn_id: str, team_name: str | None = None) -> str | None:
+        """
+        Retrieve a connection from Vault as a serialized string.
+
+        Returns the ``conn_uri`` value verbatim when present, otherwise serializes
+        the secret dict to JSON.  On Airflow 3.2+, the base-class ``get_connection``
+        deserializes the returned string using the Connection class that the framework
+        injects per execution context (ORM Connection on the server, SDK Connection in
+        workers), which avoids triggering SQLAlchemy mapper initialization in
+        task-execution subprocesses such as PythonVirtualenvOperator.  On the older
+        releases this provider still supports (2.11 / 3.0 / 3.1) there is no such
+        injection: the base ``deserialize_connection`` imports the ORM ``Connection``
+        directly, so the mapper-initialization avoidance does not apply there.
+
+        :param conn_id: connection id
+        :param team_name: Team name associated to the task trying to access the connection (if any)
+        :return: Serialized connection string or None
+        """
+        response = self._get_secret(self.connections_path, team_name, conn_id)
         if response is None:
             return None
 
         uri = response.get("conn_uri")
         if uri:
-            return Connection(conn_id, uri=uri)
+            return uri
 
-        return Connection(conn_id, **response)
+        return json.dumps(response)
 
-    def get_variable(self, key: str) -> str | None:
+    def get_variable(self, key: str, team_name: str | None = None) -> str | None:
         """
         Get Airflow Variable.
 
         :param key: Variable Key
+        :param team_name: Team name associated to the task trying to access the variable (if any)
         :return: Variable Value retrieved from the vault
         """
-        mount_point, variable_key = self._parse_path(key)
-        if self.variables_path is None or variable_key is None:
+        response = self._get_secret(self.variables_path, team_name, key)
+
+        if not response:
             return None
-        if self.variables_path == "":
-            secret_path = variable_key
-        else:
-            secret_path = self.build_path(self.variables_path, variable_key)
-        response = self.vault_client.get_secret(
-            secret_path=(mount_point + "/" if mount_point else "") + secret_path
-        )
-        return response.get("value") if response else None
+        try:
+            return response["value"]
+        except KeyError:
+            self.log.warning('Vault secret %s fetched but does not have required key "value"', key)
+            return None
 
     def get_config(self, key: str) -> str | None:
         """
         Get Airflow Configuration.
 
+        Tries each path in ``config_path`` in order and returns the value from the first one found.
+
         :param key: Configuration Option Key
         :return: Configuration Option Value retrieved from the vault
         """
-        mount_point, config_key = self._parse_path(key)
-        if self.config_path is None or config_key is None:
+        response = None
+        for base_path in self.config_path or []:
+            response = self._get_secret_with_base(base_path, key)
+            if response is not None:
+                break
+        if not response:
             return None
-        if self.config_path == "":
-            secret_path = config_key
-        else:
-            secret_path = self.build_path(self.config_path, config_key)
-        response = self.vault_client.get_secret(
-            secret_path=(mount_point + "/" if mount_point else "") + secret_path
-        )
-        return response.get("value") if response else None
+        try:
+            return response["value"]
+        except KeyError:
+            self.log.warning('Vault config %s fetched but does not have required key "value"', key)
+            return None

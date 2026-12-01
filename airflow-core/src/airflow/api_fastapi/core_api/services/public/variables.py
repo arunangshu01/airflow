@@ -17,10 +17,15 @@
 
 from __future__ import annotations
 
+import json
+from typing import cast
+
 from fastapi import HTTPException, status
+from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
 from sqlalchemy import select
 
+from airflow._shared.secrets_masker import merge
 from airflow.api_fastapi.core_api.datamodels.common import (
     BulkActionNotOnExistence,
     BulkActionOnExistence,
@@ -31,25 +36,82 @@ from airflow.api_fastapi.core_api.datamodels.common import (
 )
 from airflow.api_fastapi.core_api.datamodels.variables import (
     VariableBody,
+    VariableBodyPartial,
 )
 from airflow.api_fastapi.core_api.services.public.common import BulkService
 from airflow.models.variable import Variable
 
 
+def update_orm_from_pydantic(
+    old_variable: Variable, patch_body: VariableBody, update_mask: list[str] | None
+) -> Variable:
+    """
+    Update an existing Variable.
+
+    :param old_variable: The existing Variable ORM object to update.
+    :param patch_body: The patch request body containing fields to update.
+    :param update_mask: List of fields to update. If None, all provided fields will be updated.
+    :return: The updated Variable object.
+    :raises HTTPException: If attempting to update restricted fields (e.g., ``key``).
+    """
+    if update_mask:
+        fields_to_update = patch_body.model_fields_set & set(update_mask)
+        try:
+            VariableBodyPartial(**patch_body.model_dump(include=fields_to_update))
+        except ValidationError as e:
+            raise RequestValidationError(errors=e.errors())
+    else:
+        try:
+            VariableBody(**patch_body.model_dump())
+        except ValidationError as e:
+            raise RequestValidationError(errors=e.errors())
+    non_update_fields = {"key"}
+
+    # The UI edit form is filled from the redacted response, so saving it unchanged would otherwise
+    # write ``***`` over every sensitive field.
+    if (
+        "value" in patch_body.model_fields_set
+        and (not update_mask or "value" in update_mask)
+        and isinstance(patch_body.value, str)
+        and (old_value := old_variable.val) is not None
+    ):
+        try:
+            new_obj, old_obj = json.loads(patch_body.value), json.loads(old_value)
+        except json.JSONDecodeError:
+            merged_value = merge(patch_body.value, old_value, old_variable.key)
+        else:
+            merged = merge(new_obj, old_obj, old_variable.key)
+            # Keep the caller's formatting when there was nothing to restore. indent=2 matches VariableBody.
+            merged_value = patch_body.value if merged == new_obj else json.dumps(merged, indent=2)
+        patch_body = patch_body.model_copy(update={"value": merged_value})
+
+    # Apply patch via utility
+    return cast(
+        "Variable",
+        BulkService.apply_patch_with_update_mask(
+            model=old_variable,
+            patch_body=patch_body,
+            update_mask=update_mask,
+            non_update_fields=non_update_fields,
+        ),
+    )
+
+
 class BulkVariableService(BulkService[VariableBody]):
     """Service for handling bulk operations on variables."""
 
-    def categorize_keys(self, keys: set) -> tuple[set, set]:
+    def categorize_keys(self, keys: set) -> tuple[dict, set, set]:
         """Categorize the given keys into matched_keys and not_found_keys based on existing keys."""
-        existing_keys = {variable for variable in self.session.execute(select(Variable.key)).scalars()}
-        matched_keys = existing_keys & keys
-        not_found_keys = keys - existing_keys
-        return matched_keys, not_found_keys
+        existing_variables = self.session.execute(select(Variable).filter(Variable.key.in_(keys))).scalars()
+        existing_variables_dict = {variable.key: variable for variable in existing_variables}
+        matched_keys = set(existing_variables_dict.keys())
+        not_found_keys = keys - matched_keys
+        return existing_variables_dict, matched_keys, not_found_keys
 
     def handle_bulk_create(self, action: BulkCreateAction, results: BulkActionResponse) -> None:
         """Bulk create variables."""
         to_create_keys = {variable.key for variable in action.entities}
-        matched_keys, not_found_keys = self.categorize_keys(to_create_keys)
+        _, matched_keys, not_found_keys = self.categorize_keys(to_create_keys)
 
         try:
             if action.action_on_existence == BulkActionOnExistence.FAIL and matched_keys:
@@ -64,13 +126,12 @@ class BulkVariableService(BulkService[VariableBody]):
 
             for variable in action.entities:
                 if variable.key in create_keys:
-                    should_serialize_json = isinstance(variable.value, (dict, list))
+                    # VariableBody already JSON-encodes non-string values, so no serialize_json here.
                     Variable.set(
                         key=variable.key,
                         value=variable.value,
                         description=variable.description,
                         session=self.session,
-                        serialize_json=should_serialize_json,
                     )
                     results.success.append(variable.key)
 
@@ -80,8 +141,7 @@ class BulkVariableService(BulkService[VariableBody]):
     def handle_bulk_update(self, action: BulkUpdateAction, results: BulkActionResponse) -> None:
         """Bulk Update variables."""
         to_update_keys = {variable.key for variable in action.entities}
-        matched_keys, not_found_keys = self.categorize_keys(to_update_keys)
-
+        existing_variables_dict, matched_keys, not_found_keys = self.categorize_keys(to_update_keys)
         try:
             if action.action_on_non_existence == BulkActionNotOnExistence.FAIL and not_found_keys:
                 raise HTTPException(
@@ -94,14 +154,13 @@ class BulkVariableService(BulkService[VariableBody]):
                 update_keys = to_update_keys
 
             for variable in action.entities:
-                if variable.key in update_keys:
-                    old_variable = self.session.scalar(select(Variable).filter_by(key=variable.key).limit(1))
-                    VariableBody(**variable.model_dump())
-                    data = variable.model_dump(exclude={"key"}, by_alias=True)
+                if variable.key not in update_keys:
+                    continue
+                updated_variable = update_orm_from_pydantic(
+                    existing_variables_dict[variable.key], variable, action.update_mask
+                )
 
-                    for key, val in data.items():
-                        setattr(old_variable, key, val)
-                    results.success.append(variable.key)
+                results.success.append(updated_variable.key)
 
         except HTTPException as e:
             results.errors.append({"error": f"{e.detail}", "status_code": e.status_code})
@@ -112,7 +171,7 @@ class BulkVariableService(BulkService[VariableBody]):
     def handle_bulk_delete(self, action: BulkDeleteAction, results: BulkActionResponse) -> None:
         """Bulk delete variables."""
         to_delete_keys = set(action.entities)
-        matched_keys, not_found_keys = self.categorize_keys(to_delete_keys)
+        existing_variables_dict, matched_keys, not_found_keys = self.categorize_keys(to_delete_keys)
 
         try:
             if action.action_on_non_existence == BulkActionNotOnExistence.FAIL and not_found_keys:
@@ -126,7 +185,7 @@ class BulkVariableService(BulkService[VariableBody]):
                 delete_keys = to_delete_keys
 
             for key in delete_keys:
-                existing_variable = self.session.scalar(select(Variable).where(Variable.key == key).limit(1))
+                existing_variable = existing_variables_dict.get(key)
                 if existing_variable:
                     self.session.delete(existing_variable)
                     results.success.append(key)

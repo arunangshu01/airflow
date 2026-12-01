@@ -21,10 +21,10 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from airflow.providers.apache.cassandra.hooks.cassandra import CassandraHook
-from airflow.providers.apache.cassandra.version_compat import BaseSensorOperator
+from airflow.providers.common.compat.sdk import BaseSensorOperator
 
 if TYPE_CHECKING:
-    from airflow.utils.context import Context
+    from airflow.providers.common.compat.sdk import Context
 
 
 class CassandraRecordSensor(BaseSensorOperator):
@@ -53,7 +53,7 @@ class CassandraRecordSensor(BaseSensorOperator):
         when connecting to Cassandra cluster
     """
 
-    template_fields: Sequence[str] = ("table", "keys")
+    template_fields: Sequence[str] = ("table", "keys", "cassandra_conn_id")
 
     def __init__(
         self,

@@ -16,12 +16,15 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
+
+import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 
 import { useVariableServiceGetVariablesKey, useVariableServicePatchVariable } from "openapi/queries";
-import { toaster } from "src/components/ui";
+
+import { toaster } from "src/system-components";
+
 import type { VariableBody } from "src/pages/Variables/ManageVariable/VariableForm";
 
 export const useEditVariable = (
@@ -63,24 +66,29 @@ export const useEditVariable = (
     onSuccess,
   });
 
-  const editVariable = (addVariableRequestBody: VariableBody) => {
+  const editVariable = (editVariableRequestBody: VariableBody) => {
     const updateMask: Array<string> = [];
 
-    if (addVariableRequestBody.value !== initialVariable.value) {
+    if (editVariableRequestBody.value !== initialVariable.value) {
       updateMask.push("value");
     }
-    if (addVariableRequestBody.description !== initialVariable.description) {
+    if (editVariableRequestBody.description !== initialVariable.description) {
       updateMask.push("description");
+    }
+    if (editVariableRequestBody.team_name !== initialVariable.team_name) {
+      updateMask.push("team_name");
     }
 
     const parsedDescription =
-      addVariableRequestBody.description === "" ? undefined : addVariableRequestBody.description;
+      editVariableRequestBody.description === "" ? undefined : editVariableRequestBody.description;
+    const teamName = editVariableRequestBody.team_name === "" ? undefined : editVariableRequestBody.team_name;
 
     mutate({
       requestBody: {
         description: parsedDescription,
-        key: addVariableRequestBody.key,
-        value: addVariableRequestBody.value,
+        key: editVariableRequestBody.key,
+        team_name: teamName,
+        value: editVariableRequestBody.value,
       },
       updateMask,
       variableKey: initialVariable.key,

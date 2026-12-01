@@ -27,6 +27,348 @@
 Changelog
 ---------
 
+1.15.0
+......
+
+Features
+~~~~~~~~
+
+* ``Support task loop coordinates in remote log identifiers (#74345)``
+
+Bug Fixes
+~~~~~~~~~
+
+* ``Avoid errors when reading callback logs without a task instance (#73580)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+
+1.14.0
+......
+
+Features
+~~~~~~~~
+
+* ``Look up task logs by task try UUID (#74204)``
+
+Bug Fixes
+~~~~~~~~~
+
+* ``Allow OpensearchTaskHandler and OpensearchRemoteLogIO to take empty username and password (#71692)``
+* ``Fix OpenSearch provider log pagination (#73947)``
+* ``Fix Elasticsearch and OpenSearch response wrapper bugs (#73725)``
+
+Misc
+~~~~
+
+* ``Drop support for Python 3.10 (#74157)``
+* ``Use Task SDK TaskInstanceState in OpenSearch log handler (#72444)``
+
+Doc-only
+~~~~~~~~
+
+* ``Update provider READMEs for the Python 3.11 baseline (#74158)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+   * ``[main] Upgrade important CI environment (#73629)``
+
+1.13.0
+......
+
+Features
+~~~~~~~~
+
+* ``Template every connection id accepted by provider operators (#73286)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+   * ``Revert "[main] Upgrade important CI environment (#73308)" (#73621)``
+   * ``[main] Upgrade important CI environment (#73308)``
+
+1.12.1
+......
+
+Bug Fixes
+~~~~~~~~~
+
+* ``Do not forward an empty ca_certs to the OpenSearch log client (#72552)``
+
+Misc
+~~~~
+
+* ``Use common.compat.sdk for the remaining provider timezone imports (#71209)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+   * ``Adopt flit 4 as the provider distribution build backend (#71186)``
+
+1.12.0
+......
+
+Features
+~~~~~~~~
+
+* ``Add OpensearchRemoteLogIO.from_config and register opensearch scheme (#70295)``
+
+Bug Fixes
+~~~~~~~~~
+
+* ``Do not show @timestamp in logs in UI (#70790)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+   * ``Use common.compat.sdk for timezone imports in providers (#70492)``
+
+1.11.1
+......
+
+Bug Fixes
+~~~~~~~~~
+
+* ``Prevent malformed OpenSearch log entries from crashing task log fetch (#69307)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+
+
+1.11.0
+......
+
+Features
+~~~~~~~~
+
+* ``Show running task logs in the UI with OpenSearch remote logging (#69407)``
+* ``Generalize extra parameters (#65613)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+   * ``Fix inconsistency between generated provider docs and pyproject.toml (#68991)``
+
+1.10.0
+......
+
+Features
+~~~~~~~~
+
+* ``Add remote log upload support for callback subprocesses (#66379)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+
+``OpensearchTaskHandler`` no longer silently registers itself as the remote
+task-log reader during ``dictConfig``. The implicit registration still happens
+for one more release but now emits an ``AirflowProviderDeprecationWarning`` and
+will be removed in a future provider release. If you ship a custom
+``[logging] logging_config_class`` module that swaps in ``OpensearchTaskHandler``,
+set ``REMOTE_TASK_LOG = OpensearchRemoteLogIO(...)`` at module scope in that
+module. See the OpenSearch provider's logging guide for the updated override
+example.
+
+1.9.3
+.....
+
+Misc
+~~~~
+
+* ``Refactor Opensearch log formatter to use timezone.from_timestamp (#66856)``
+* ``Deprecate implicit REMOTE_TASK_LOG registration in OpensearchTaskHandler (#67106)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+
+
+1.9.2
+.....
+
+Bug Fixes
+~~~~~~~~~
+
+* ``Adjust log message header for expandable sources (#66570)``
+
+Doc-only
+~~~~~~~~
+
+* ``Fix elasticsearch and opensearch providers changelog.rst (#67007)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+   * ``Add explicit [tool.flit.sdist] sections to flit-based pyproject.tomls (#65861)``
+   * ``Providers wave 2026-04-21 (#65614)``
+   * ``Providers wave 2026-04-21``
+
+1.9.1
+.....
+
+.. note::
+  When the ``[opensearch] host`` config embeds credentials
+  (``https://user:password@opensearch.example.com:9200``), the log-source
+  label shown in task logs is now the host URL with the ``user:password@``
+  portion stripped. Previously the full URL (including credentials) could
+  appear as a dictionary key in the task-log output when log-hits did not
+  carry a ``host`` field. The OpenSearch client is still connected using
+  the full URL, so authentication is unaffected.
+
+Bug Fixes
+~~~~~~~~~
+
+* ``Strip userinfo from OpenSearch host URL before using it as task-log label (#65509)``
+* ``Fix opensearch provider to use SDK imports for Airflow 3.2+ (#65076)``
+
+Doc-only
+~~~~~~~~
+
+* ``Document OpenSearch logging override needed on Airflow 3.0.0 – 3.2.0 (#65209)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+   * ``Fix stale system test documentation links (#65071)``
+
+1.9.0
+.....
+
+Features
+~~~~~~~~
+
+* ``Add 'write_to_os' writing task logs to opensearch (#64364)``
+
+Misc
+~~~~
+
+* ``Load hook metadata from YAML without importing Hook class (#63826)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+
+1.8.5
+.....
+
+Bug Fixes
+~~~~~~~~~
+
+* ``Elasticsearch / OpenSearch logging exception details are missing in task log tab (#63739)``
+
+Misc
+~~~~
+
+* ``Add Python 3.14 Support (#63520)``
+
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+   * ``Add *.iml to .gitignore in all distributions (#63636)``
+   * ``Update provider's compatibility matrix with 2.11.1 (#62295)``
+   * ``Prepare documentation for next release of providers (2026-02-24) (#62495)``
+   * ``Add 'lifecycle' field to provider.yaml schema and all providers per AIP-95 (#62190)``
+   * ``[Part 2] Migrate connection UI metadata to YAML for more providers (#62109)``
+   * ``Standardize connection docs labels across providers (#63455)``
+
+1.8.4
+.....
+
+Misc
+~~~~
+
+* ``Refactor opensearch, elasticsearch, amazon providers to use SQLA2  Related to #59402 (#60497)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+
+1.8.3
+.....
+
+Misc
+~~~~
+
+* ``New year means updated Copyright notices (#60344)``
+* ``Updated conf import for std,es,os,ms providers (#60030)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+
+1.8.2
+.....
+
+Misc
+~~~~
+
+* ``Remove top-level SDK reference in Core (#59817)``
+* ``Extract shared "module_loading" distribution (#59139)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+
+1.8.1
+.....
+
+Misc
+~~~~
+
+* ``Add backcompat for exceptions in providers (#58727)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+
+1.8.0
+.....
+
+.. note::
+    This release of provider is only available for Airflow 2.11+ as explained in the
+    Apache Airflow providers support policy <https://github.com/apache/airflow/blob/main/PROVIDERS.rst#minimum-supported-version-of-airflow-for-community-managed-providers>_.
+
+Misc
+~~~~
+
+* ``Bump minimum Airflow version in providers to Airflow 2.11.0 (#58612)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+
+1.7.5
+.....
+
+Misc
+~~~~
+
+* ``Convert all airflow distributions to be compliant with ASF requirements (#58138)``
+* ``Migrate 'opensearch' provider to 'common.compat'  (#57129)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+   * ``Delete all unnecessary LICENSE Files (#58191)``
+
+1.7.4
+.....
+
+Misc
+~~~~
+
+* ``fix mypy type errors in opensearch provider for sqlalchemy 2 upgrade (#56819)``
+
+Doc-only
+~~~~~~~~
+
+* ``Remove placeholder Release Date in changelog and index files (#56056)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+
+1.7.3
+.....
+
+
+Bug Fixes
+~~~~~~~~~
+
+* ``[OSSTaskHandler, CloudwatchTaskHandler, S3TaskHandler, HdfsTaskHandler, ElasticsearchTaskHandler, GCSTaskHandler, OpensearchTaskHandler, RedisTaskHandler, WasbTaskHandler] supports log file size handling (#55455)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+   * ``Prepare release for Sep 2025 1st wave of providers (#55203)``
+   * ``Fix Airflow 2 reference in README/index of providers (#55240)``
+   * ``Remove airflow.models.DAG (#54383)``
+   * ``Switch pre-commit to prek (#54258)``
+
 1.7.2
 .....
 

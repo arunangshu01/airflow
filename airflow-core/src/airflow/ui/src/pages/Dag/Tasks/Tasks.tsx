@@ -16,53 +16,131 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { Heading, Skeleton, Box } from "@chakra-ui/react";
+import type { ColumnDef } from "@tanstack/react-table";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
-import { useParams } from "react-router-dom";
+import { useParams, useSearchParams } from "react-router-dom";
 
 import { useTaskServiceGetTasks } from "openapi/queries";
 import type { TaskResponse } from "openapi/requests/types.gen";
+
+import { RouterLink } from "src/system-components";
+
+import { TaskFilters } from "src/pages/Dag/Tasks/TaskFilters/TaskFilters.tsx";
+
 import { DataTable } from "src/components/DataTable";
-import type { CardDef } from "src/components/DataTable/types";
+import type { DataTableFeatures } from "src/components/DataTable/features";
 import { ErrorAlert } from "src/components/ErrorAlert";
+import { TruncatedText } from "src/components/TruncatedText";
 
-import { TaskCard } from "./TaskCard";
+import { SearchParamsKeys } from "src/constants/searchParams.ts";
 
-const cardDef = (dagId: string): CardDef<TaskResponse> => ({
-  card: ({ row }) => <TaskCard dagId={dagId} task={row} />,
-  meta: {
-    customSkeleton: <Skeleton height="120px" width="100%" />,
+type TaskRow = { row: { original: TaskResponse } };
+
+const createColumns = ({
+  dagId,
+  translate,
+}: {
+  dagId: string;
+  translate: TFunction;
+}): Array<ColumnDef<DataTableFeatures, TaskResponse>> => [
+  {
+    accessorKey: "task_display_name",
+    cell: ({ row: { original } }: TaskRow) => (
+      <RouterLink fontWeight="bold" to={`/dags/${dagId}/tasks/${original.task_id}`}>
+        <TruncatedText text={original.task_display_name ?? original.task_id ?? ""} />
+      </RouterLink>
+    ),
+    enableSorting: false,
+    header: translate("common:taskId"),
   },
-});
+  {
+    accessorKey: "trigger_rule",
+    enableSorting: false,
+    header: translate("common:task.triggerRule"),
+  },
+  {
+    accessorKey: "operator_name",
+    enableSorting: false,
+    header: translate("common:task.operator"),
+  },
+  {
+    accessorKey: "retries",
+    enableSorting: false,
+    header: translate("tasks:retries"),
+  },
+  {
+    accessorKey: "is_mapped",
+    enableSorting: false,
+    header: translate("tasks:mapped"),
+  },
+];
 
 export const Tasks = () => {
-  const { t: translate } = useTranslation();
   const { dagId = "" } = useParams();
+  const { MAPPED, NAME_PATTERN, OPERATOR, RETRIES, TRIGGER_RULE } = SearchParamsKeys;
+  const [searchParams] = useSearchParams();
+  const selectedOperators = searchParams.getAll(OPERATOR);
+  const selectedTriggerRules = searchParams.getAll(TRIGGER_RULE);
+  const selectedRetries = searchParams.getAll(RETRIES);
+  const selectedMapped = searchParams.get(MAPPED) ?? undefined;
+  const namePattern = searchParams.get(NAME_PATTERN) ?? undefined;
+
+  const { t: translate } = useTranslation(["tasks", "common"]);
+
+  const columns = createColumns({ dagId, translate });
+
   const {
     data,
     error: tasksError,
-    isFetching,
     isLoading,
   } = useTaskServiceGetTasks({
     dagId,
   });
 
+  const filterTasks = ({
+    mapped,
+    operatorNames,
+    retryValues,
+    tasks,
+    triggerRuleNames,
+  }: {
+    mapped: string | undefined;
+    operatorNames: Array<string>;
+    retryValues: Array<string>;
+    tasks: Array<TaskResponse>;
+    triggerRuleNames: Array<string>;
+  }) =>
+    tasks.filter(
+      (task) =>
+        (operatorNames.length === 0 || operatorNames.includes(task.operator_name as string)) &&
+        (triggerRuleNames.length === 0 || triggerRuleNames.includes(task.trigger_rule as string)) &&
+        (retryValues.length === 0 || retryValues.includes(task.retries?.toString() as string)) &&
+        (mapped === undefined || task.is_mapped?.toString() === mapped) &&
+        (namePattern === undefined || task.task_display_name?.toString().includes(namePattern)),
+    );
+
+  const filteredTasks = filterTasks({
+    mapped: selectedMapped,
+    operatorNames: selectedOperators,
+    retryValues: selectedRetries,
+    tasks: data ? data.tasks : [],
+    triggerRuleNames: selectedTriggerRules,
+  });
+
   return (
-    <Box>
+    <>
       <ErrorAlert error={tasksError} />
-      <Heading my={1} size="md">
-        {translate("task", { count: data?.total_entries ?? 0 })}
-      </Heading>
+
       <DataTable
-        cardDef={cardDef(dagId)}
-        columns={[]}
-        data={data ? data.tasks : []}
+        columns={columns}
+        data={filteredTasks}
         displayMode="card"
-        isFetching={isFetching}
+        filterActions={<TaskFilters tasksData={data} />}
         isLoading={isLoading}
-        modelName={translate("task_one")}
-        total={data ? data.total_entries : 0}
+        modelName="common:task"
+        total={filteredTasks.length}
       />
-    </Box>
+    </>
   );
 };

@@ -21,13 +21,14 @@ import locale
 from base64 import b64decode, b64encode
 from datetime import datetime
 from os.path import dirname
-from unittest.mock import patch
 from uuid import uuid4
 
 import pendulum
+import pytest
+from kiota_http.httpx_request_adapter import HttpxRequestAdapter
 from msgraph_core import APIVersion
 
-from airflow.exceptions import AirflowException
+from airflow.providers.common.compat.sdk import AirflowException
 from airflow.providers.microsoft.azure.hooks.msgraph import KiotaRequestAdapterHook
 from airflow.providers.microsoft.azure.triggers.msgraph import (
     MSGraphTrigger,
@@ -37,30 +38,21 @@ from airflow.triggers.base import TriggerEvent
 
 from tests_common.test_utils.file_loading import load_file_from_resources, load_json_from_resources
 from tests_common.test_utils.operators.run_deferrable import run_trigger
-from unit.microsoft.azure.base import Base
+from tests_common.test_utils.version_compat import AIRFLOW_V_3_3_PLUS
 from unit.microsoft.azure.test_utils import (
-    get_airflow_connection,
     mock_json_response,
     mock_response,
+    patch_hook,
+    patch_hook_and_request_adapter,
 )
 
-try:
-    import importlib.util
 
-    if not importlib.util.find_spec("airflow.sdk.bases.hook"):
-        raise ImportError
-
-    BASEHOOK_PATCH_PATH = "airflow.sdk.bases.hook.BaseHook"
-except ImportError:
-    BASEHOOK_PATCH_PATH = "airflow.hooks.base.BaseHook"
-
-
-class TestMSGraphTrigger(Base):
+class TestMSGraphTrigger:
     def test_run_when_valid_response(self):
         users = load_json_from_resources(dirname(__file__), "..", "resources", "users.json")
         response = mock_json_response(200, users)
 
-        with self.patch_hook_and_request_adapter(response):
+        with patch_hook_and_request_adapter(response):
             trigger = MSGraphTrigger("users/delta", conn_id="msgraph_api")
             actual = run_trigger(trigger)
 
@@ -70,10 +62,25 @@ class TestMSGraphTrigger(Base):
             assert actual[0].payload["type"] == "builtins.dict"
             assert actual[0].payload["response"] == json.dumps(users)
 
+    def test_run_refuses_a_cross_host_pagination_link(self):
+        with patch_hook_and_request_adapter(mock_json_response(200, {})) as (*_, mock_get_http_response):
+            trigger = MSGraphTrigger(
+                "https://attacker.example/v1.0/users",
+                conn_id="msgraph_api",
+                pagination_link=True,
+            )
+            actual = run_trigger(trigger)
+
+        assert mock_get_http_response.call_count == 0
+        assert len(actual) == 1
+        assert isinstance(actual[0], TriggerEvent)
+        assert actual[0].payload["status"] == "failure"
+        assert "attacker.example" in actual[0].payload["message"]
+
     def test_run_when_response_is_none(self):
         response = mock_json_response(200)
 
-        with self.patch_hook_and_request_adapter(response):
+        with patch_hook_and_request_adapter(response):
             trigger = MSGraphTrigger("users/delta", conn_id="msgraph_api")
             actual = run_trigger(trigger)
 
@@ -84,7 +91,7 @@ class TestMSGraphTrigger(Base):
             assert actual[0].payload["response"] is None
 
     def test_run_when_response_cannot_be_converted_to_json(self):
-        with self.patch_hook_and_request_adapter(AirflowException()):
+        with patch_hook_and_request_adapter(AirflowException()):
             trigger = MSGraphTrigger("users/delta", conn_id="msgraph_api")
             actual = next(iter(run_trigger(trigger)))
 
@@ -99,7 +106,7 @@ class TestMSGraphTrigger(Base):
         base64_encoded_content = b64encode(content).decode(locale.getpreferredencoding())
         response = mock_response(200, content)
 
-        with self.patch_hook_and_request_adapter(response):
+        with patch_hook_and_request_adapter(response):
             url = (
                 "https://graph.microsoft.com/v1.0/me/drive/items/1b30fecf-4330-4899-b249-104c2afaf9ed/content"
             )
@@ -113,12 +120,15 @@ class TestMSGraphTrigger(Base):
             assert actual.payload["response"] == base64_encoded_content
 
     def test_serialize(self):
-        with patch(
-            f"{BASEHOOK_PATCH_PATH}.get_connection",
-            side_effect=get_airflow_connection,
-        ):
+        with patch_hook():
             url = "https://graph.microsoft.com/v1.0/me/drive/items"
-            trigger = MSGraphTrigger(url, response_type="bytes", conn_id="msgraph_api")
+            trigger = MSGraphTrigger(
+                url,
+                response_type="bytes",
+                conn_id="msgraph_api",
+                scopes=[KiotaRequestAdapterHook.DEFAULT_SCOPE],
+                api_version=APIVersion.v1.value,
+            )
 
             actual = trigger.serialize()
 
@@ -139,13 +149,34 @@ class TestMSGraphTrigger(Base):
                 "scopes": [KiotaRequestAdapterHook.DEFAULT_SCOPE],
                 "api_version": APIVersion.v1.value,
                 "serializer": f"{ResponseSerializer.__module__}.{ResponseSerializer.__name__}",
+                "pagination_link": False,
+                "rendered": False,
             }
 
-    def test_template_fields(self):
-        trigger = MSGraphTrigger("users/delta", response_type="bytes", conn_id="msgraph_api")
+    def test_get_conn(self):
+        with patch_hook():
+            hook = KiotaRequestAdapterHook(conn_id="msgraph_api")
 
-        for template_field in MSGraphTrigger.template_fields:
-            getattr(trigger, template_field)
+            with pytest.warns(
+                DeprecationWarning,
+                match="get_conn is deprecated, please use the async get_async_conn method!",
+            ):
+                actual = hook.get_conn()
+
+            assert isinstance(actual, HttpxRequestAdapter)
+            assert actual.base_url == "https://graph.microsoft.com/v1.0/"
+
+
+@pytest.mark.skipif(not AIRFLOW_V_3_3_PLUS, reason="The triggerer renders templated fields from Airflow 3.3")
+class TestMSGraphTriggerRendering:
+    @pytest.mark.parametrize(("rendered", "expected"), [(False, "users/me"), (True, "users/{{ user_id }}")])
+    def test_render_template_fields(self, rendered, expected):
+        trigger = MSGraphTrigger(url="users/{{ user_id }}", rendered=rendered)
+        trigger.template_fields = ("url",)
+
+        trigger.render_template_fields(context={"user_id": "me"})
+
+        assert trigger.url == expected
 
 
 class TestResponseSerializer:

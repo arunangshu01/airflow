@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 
 from google.api_core import exceptions
 
-from airflow.exceptions import AirflowException
+from airflow.providers.common.compat.sdk import AirflowException
 from airflow.providers.google.cloud.hooks.vertex_ai.experiment_service import (
     ExperimentHook,
     ExperimentRunHook,
@@ -30,7 +30,7 @@ from airflow.providers.google.cloud.hooks.vertex_ai.experiment_service import (
 from airflow.providers.google.cloud.operators.cloud_base import GoogleCloudBaseOperator
 
 if TYPE_CHECKING:
-    from airflow.utils.context import Context
+    from airflow.providers.common.compat.sdk import Context
 
 
 class CreateExperimentOperator(GoogleCloudBaseOperator):
@@ -60,6 +60,7 @@ class CreateExperimentOperator(GoogleCloudBaseOperator):
         "project_id",
         "impersonation_chain",
         "experiment_name",
+        "gcp_conn_id",
     )
 
     def __init__(
@@ -129,6 +130,7 @@ class DeleteExperimentOperator(GoogleCloudBaseOperator):
         "project_id",
         "impersonation_chain",
         "experiment_name",
+        "gcp_conn_id",
     )
 
     def __init__(
@@ -197,6 +199,7 @@ class CreateExperimentRunOperator(GoogleCloudBaseOperator):
         "impersonation_chain",
         "experiment_name",
         "experiment_run_name",
+        "gcp_conn_id",
     )
 
     def __init__(
@@ -266,6 +269,7 @@ class ListExperimentRunsOperator(GoogleCloudBaseOperator):
         "project_id",
         "impersonation_chain",
         "experiment_name",
+        "gcp_conn_id",
     )
 
     def __init__(
@@ -328,6 +332,7 @@ class UpdateExperimentRunStateOperator(GoogleCloudBaseOperator):
         "experiment_name",
         "experiment_run_name",
         "new_state",
+        "gcp_conn_id",
     )
 
     def __init__(
@@ -395,6 +400,7 @@ class DeleteExperimentRunOperator(GoogleCloudBaseOperator):
         "impersonation_chain",
         "experiment_name",
         "experiment_run_name",
+        "gcp_conn_id",
     )
 
     def __init__(

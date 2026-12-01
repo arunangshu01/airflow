@@ -16,15 +16,29 @@
 # under the License.
 from __future__ import annotations
 
+import asyncio
 import collections
 import contextlib
+import functools
+import inspect
+import json
+import os
+import warnings
 from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
+from datetime import UTC, datetime, timedelta
 from functools import cache
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, overload
+from uuid import UUID
 
 import attrs
 import structlog
+from pydantic import AwareDatetime, TypeAdapter
 
+from airflow.sdk._shared.observability.metrics import stats
+from airflow.sdk._shared.secrets_backend.base import call_secrets_backend_method
+from airflow.sdk._shared.state import AssetScope
+from airflow.sdk.configuration import conf
 from airflow.sdk.definitions._internal.contextmanager import _CURRENT_CONTEXT
 from airflow.sdk.definitions._internal.types import NOTSET
 from airflow.sdk.definitions.asset import (
@@ -38,13 +52,52 @@ from airflow.sdk.definitions.asset import (
     AssetUriRef,
     BaseAssetUniqueKey,
 )
-from airflow.sdk.exceptions import AirflowRuntimeError, ErrorType
-from airflow.sdk.execution_time.secrets_masker import mask_secret
+from airflow.sdk.exceptions import (
+    AirflowNotFoundException,
+    AirflowRuntimeError,
+    AirflowSecretsBackendAccessDenied,
+    DeprecatedVariableNoneValueWarning,
+    ErrorType,
+)
+from airflow.sdk.execution_time.comms import (
+    AssetsByAliasResult,
+    AssetStateStoreResult,
+    ClearAssetStateStoreByName,
+    ClearAssetStateStoreByUri,
+    ClearTaskStateStore,
+    DeleteAssetStateStoreByName,
+    DeleteAssetStateStoreByUri,
+    DeleteTaskStateStore,
+    DeleteVariable,
+    ErrorResponse,
+    GetAssetByName,
+    GetAssetByUri,
+    GetAssetEventByAsset,
+    GetAssetEventByAssetAlias,
+    GetAssetsByAlias,
+    GetAssetStateStoreByName,
+    GetAssetStateStoreByUri,
+    GetPrevSuccessfulDagRun,
+    GetTaskStateStore,
+    GetVariableKeys,
+    PrevSuccessfulDagRunResponse,
+    PrevSuccessfulDagRunResult,
+    PutVariable,
+    SetAssetStateStoreByName,
+    SetAssetStateStoreByUri,
+    SetTaskStateStore,
+    TaskStateStoreResult,
+    ToSupervisor,
+    VariableKeysResult,
+)
+from airflow.sdk.log import amask_secret, mask_secret
 
 if TYPE_CHECKING:
-    from uuid import UUID
+    from typing import Self
 
-    from airflow.sdk import Variable
+    from pydantic.types import JsonValue
+
+    from airflow.sdk._shared.state import TaskScope
     from airflow.sdk.bases.operator import BaseOperator
     from airflow.sdk.definitions.connection import Connection
     from airflow.sdk.definitions.context import Context
@@ -55,9 +108,9 @@ if TYPE_CHECKING:
         AssetResult,
         ConnectionResult,
         OKResponse,
-        PrevSuccessfulDagRunResponse,
-        VariableResult,
+        ReceiveMsgType,
     )
+    from airflow.sdk.state import BaseStoreBackend
     from airflow.sdk.types import OutletEventAccessorsProtocol
 
 
@@ -93,122 +146,411 @@ AIRFLOW_VAR_NAME_FORMAT_MAPPING = {
         "default": f"{DEFAULT_FORMAT_PREFIX}dag_email",
         "env_var_format": f"{ENV_VAR_FORMAT_PREFIX}DAG_EMAIL",
     },
+    "AIRFLOW_CONTEXT_TEAM_NAME": {
+        "default": f"{DEFAULT_FORMAT_PREFIX}team_name",
+        "env_var_format": f"{ENV_VAR_FORMAT_PREFIX}TEAM_NAME",
+    },
 }
 
 
 log = structlog.get_logger(logger_name="task")
 
+#: Pass as ``retention`` to ``task_state_store.set()`` to store a key that never expires,
+#: regardless of the global ``[state_store] default_retention_days`` config.
+#: Example: ``context["task_state_store"].set("job_id", job_id, retention=NEVER_EXPIRE)``
+NEVER_EXPIRE: timedelta = timedelta.max
+
+_EXTERNAL_STATE_REF_KEY = "__airflow_state_ref__"
+
+_AWARE_DATETIME_ADAPTER = TypeAdapter(AwareDatetime)
+
+
+def _wrap_external_ref(ref: str) -> dict[str, JsonValue]:
+    return {_EXTERNAL_STATE_REF_KEY: ref}
+
+
+def _unwrap_external_ref(stored: dict) -> str | None:
+    return stored.get(_EXTERNAL_STATE_REF_KEY)
+
+
+def _json_size_exceeds(value: JsonValue, limit: int) -> bool:
+    """
+    Whether ``len(json.dumps(value))`` exceeds ``limit``.
+
+    Encoding stops at the first piece that crosses the limit, so a large list or dict is never
+    encoded in full. Each string is still escaped whole before it is counted.
+    """
+    size = 0
+    for chunk in json.JSONEncoder().iterencode(value):
+        size += len(chunk)
+        if size > limit:
+            return True
+    return False
+
+
+def _warn_if_oversized(kind: str, key: str, stored: JsonValue) -> None:
+    limit = conf.getint("state_store", "max_value_storage_bytes")
+    if limit > 0 and _json_size_exceeds(stored, limit):
+        log.warning(
+            "%s state store value for key %r exceeds configured max_value_storage_bytes=%d. "
+            "Consider configuring [workers] state_store_backend to offload large payloads.",
+            kind,
+            key,
+            limit,
+        )
+
+
 T = TypeVar("T")
 
 
-def _convert_connection_result_conn(conn_result: ConnectionResult) -> Connection:
+def _process_connection_result_conn(conn_result: ReceiveMsgType | None) -> Connection:
     from airflow.sdk.definitions.connection import Connection
+
+    if isinstance(conn_result, ErrorResponse):
+        raise AirflowRuntimeError(conn_result)
+
+    if TYPE_CHECKING:
+        assert isinstance(conn_result, ConnectionResult)
 
     # `by_alias=True` is used to convert the `schema` field to `schema_` in the Connection model
     return Connection(**conn_result.model_dump(exclude={"type"}, by_alias=True))
 
 
-def _convert_variable_result_to_variable(var_result: VariableResult, deserialize_json: bool) -> Variable:
-    from airflow.sdk.definitions.variable import Variable
+def _mask_connection_secrets(conn: Connection) -> None:
+    """Mask sensitive connection fields from logs."""
+    if conn.password:
+        mask_secret(conn.password)
+    if conn.extra:
+        mask_secret(conn.extra)
 
-    if deserialize_json:
-        import json
 
-        var_result.value = json.loads(var_result.value)  # type: ignore
-    return Variable(**var_result.model_dump(exclude={"type"}))
+async def _amask_connection_secrets(conn: Connection) -> None:
+    """Async version: mask sensitive connection fields from logs."""
+    if conn.password:
+        await amask_secret(conn.password)
+    if conn.extra:
+        await amask_secret(conn.extra)
+
+
+_preset_connections: ContextVar[dict[str, Connection] | None] = ContextVar(
+    "_preset_connections", default=None
+)
+
+# A plain global rather than a ContextVar, so threads started by task code see it too.
+# Also exported to the environment, so child interpreters such as virtualenv tasks can
+# restore it in reinit_supervisor_comms.
+_current_team_name: str | None = None
+_CURRENT_TEAM_NAME_ENV_VAR = "_AIRFLOW__CURRENT_TEAM_NAME"
+
+
+def set_current_team_name(team_name: str | None) -> None:
+    """Set the team that Connection and Variable lookups in this process and its children belong to."""
+    global _current_team_name
+    _current_team_name = team_name
+    if team_name:
+        os.environ[_CURRENT_TEAM_NAME_ENV_VAR] = team_name
+    else:
+        os.environ.pop(_CURRENT_TEAM_NAME_ENV_VAR, None)
 
 
 def _get_connection(conn_id: str) -> Connection:
+    preset = _preset_connections.get()
+    if preset is not None and conn_id in preset:
+        conn = preset[conn_id]
+        _mask_connection_secrets(conn)
+        return conn
+
+    from airflow.sdk.execution_time.cache import SecretCache
     from airflow.sdk.execution_time.supervisor import ensure_secrets_backend_loaded
 
-    # TODO: check cache first
-    # enabled only if SecretCache.init() has been called first
+    # Check cache first (optional; only on dag processor)
+    try:
+        uri = SecretCache.get_connection_uri(conn_id, team_name=_current_team_name)
+        from airflow.sdk.definitions.connection import Connection
 
-    # iterate over configured backends if not in cache (or expired)
+        conn = Connection.from_uri(uri, conn_id=conn_id)
+        _mask_connection_secrets(conn)
+        return conn
+    except SecretCache.NotPresentException:
+        pass  # continue to backends
+
+    # Iterate over configured backends (which may include SupervisorCommsSecretsBackend
+    # in worker contexts or MetastoreBackend in API server contexts)
     backends = ensure_secrets_backend_loaded()
     for secrets_backend in backends:
         try:
-            conn = secrets_backend.get_connection(conn_id=conn_id)
+            conn = call_secrets_backend_method(
+                secrets_backend.get_connection, team_name=_current_team_name, conn_id=conn_id
+            )
             if conn:
+                SecretCache.save_connection_uri(conn_id, conn.get_uri(), team_name=_current_team_name)
+                _mask_connection_secrets(conn)
                 return conn
+        except AirflowSecretsBackendAccessDenied:
+            # Authoritative deny — must NOT fall through to a less-restrictive backend.
+            raise
         except Exception:
-            log.exception(
+            log.debug(
                 "Unable to retrieve connection from secrets backend (%s). "
                 "Checking subsequent secrets backend.",
                 type(secrets_backend).__name__,
+                exc_info=True,
             )
 
-    if backends:
-        log.debug(
-            "Connection not found in any of the configured Secrets Backends. Trying to retrieve from API server",
-            conn_id=conn_id,
-        )
+    # If no backend found the connection, raise an error
 
-    # TODO: This should probably be moved to a separate module like `airflow.sdk.execution_time.comms`
-    #   or `airflow.sdk.execution_time.connection`
-    #   A reason to not move it to `airflow.sdk.execution_time.comms` is that it
-    #   will make that module depend on Task SDK, which is not ideal because we intend to
-    #   keep Task SDK as a separate package than execution time mods.
-    from airflow.sdk.execution_time.comms import ErrorResponse, GetConnection
-    from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+    raise AirflowNotFoundException(f"The conn_id `{conn_id}` isn't defined")
 
-    msg = SUPERVISOR_COMMS.send(GetConnection(conn_id=conn_id))
 
-    if isinstance(msg, ErrorResponse):
-        raise AirflowRuntimeError(msg)
+async def _async_get_connection(conn_id: str) -> Connection:
+    preset = _preset_connections.get()
+    if preset is not None and conn_id in preset:
+        conn = preset[conn_id]
+        await _amask_connection_secrets(conn)
+        return conn
 
-    if TYPE_CHECKING:
-        assert isinstance(msg, ConnectionResult)
-    return _convert_connection_result_conn(msg)
+    from asgiref.sync import sync_to_async
+
+    from airflow.sdk.execution_time.cache import SecretCache
+
+    # Check cache first
+    try:
+        uri = SecretCache.get_connection_uri(conn_id, team_name=_current_team_name)
+        from airflow.sdk.definitions.connection import Connection
+
+        conn = Connection.from_uri(uri, conn_id=conn_id)
+        await _amask_connection_secrets(conn)
+        return conn
+    except SecretCache.NotPresentException:
+        pass  # continue to backends
+
+    from airflow.sdk.execution_time.supervisor import ensure_secrets_backend_loaded
+
+    # Try secrets backends
+    backends = ensure_secrets_backend_loaded()
+    for secrets_backend in backends:
+        try:
+            # Use async method if available, otherwise wrap sync method
+            # getattr avoids triggering AsyncMock coroutine creation under Python 3.13
+            async_method = getattr(secrets_backend, "aget_connection", None)
+            if async_method is not None:
+                maybe_awaitable = call_secrets_backend_method(
+                    async_method, team_name=_current_team_name, conn_id=conn_id
+                )
+                conn = await maybe_awaitable if inspect.isawaitable(maybe_awaitable) else maybe_awaitable
+            else:
+                conn = await sync_to_async(call_secrets_backend_method)(
+                    secrets_backend.get_connection, team_name=_current_team_name, conn_id=conn_id
+                )
+
+            if conn:
+                # Use aget_uri if the returned connection object supports it (the SDK's own
+                # Connection class does); otherwise fall back to the sync get_uri, since backends
+                # can hand back other connection-shaped objects (e.g. MetastoreBackend returns
+                # airflow.models.Connection, which has no aget_uri).
+                aget_uri = getattr(conn, "aget_uri", None)
+                if aget_uri is not None:
+                    uri = await aget_uri()
+                else:
+                    uri = await sync_to_async(conn.get_uri)()
+                SecretCache.save_connection_uri(conn_id, uri, team_name=_current_team_name)
+                await _amask_connection_secrets(conn)
+                return conn
+        except AirflowSecretsBackendAccessDenied:
+            # Authoritative deny — must NOT fall through to a less-restrictive backend.
+            raise
+        except Exception:
+            # If one backend fails, try the next one
+            log.debug(
+                "Unable to retrieve connection from secrets backend (%s). "
+                "Checking subsequent secrets backend.",
+                type(secrets_backend).__name__,
+                exc_info=True,
+            )
+
+    # If no backend found the connection, raise an error
+
+    raise AirflowNotFoundException(f"The conn_id `{conn_id}` isn't defined")
+
+
+def _mask_and_deserialize_variable(raw: str, key: str, deserialize_json: bool) -> Any:
+    mask_secret(raw, key)
+    if not deserialize_json:
+        return raw
+    val = json.loads(raw)
+    if isinstance(val, str):
+        mask_secret(val, key)
+    elif isinstance(val, dict):
+        # Masked by the dict's own inner key names, which is what ``add_mask`` uses.
+        mask_secret(val)
+    elif isinstance(val, list):
+        # Pass the Variable's key so list elements inherit the Variable's sensitivity
+        # instead of being added to the global mask patterns.
+        mask_secret(val, key)
+    return val
+
+
+async def _async_mask_and_deserialize_variable(raw: str, key: str, deserialize_json: bool) -> Any:
+    await amask_secret(raw, key)
+    if not deserialize_json:
+        return raw
+    val = json.loads(raw)
+    if isinstance(val, str):
+        await amask_secret(val, key)
+    elif isinstance(val, dict):
+        # Masked by the dict's own inner key names, which is what ``add_mask`` uses.
+        await amask_secret(val)
+    elif isinstance(val, list):
+        # Pass the Variable's key so list elements inherit the Variable's sensitivity
+        # instead of being added to the global mask patterns.
+        await amask_secret(val, key)
+    return val
 
 
 def _get_variable(key: str, deserialize_json: bool) -> Any:
-    # TODO: check cache first
-    # enabled only if SecretCache.init() has been called first
+    from airflow.sdk.execution_time.cache import SecretCache
     from airflow.sdk.execution_time.supervisor import ensure_secrets_backend_loaded
 
+    # Check cache first
+    try:
+        var_val = SecretCache.get_variable(key, team_name=_current_team_name)
+        if var_val is not None:
+            return _mask_and_deserialize_variable(var_val, key, deserialize_json)
+    except SecretCache.NotPresentException:
+        pass  # Continue to check backends
+
     backends = ensure_secrets_backend_loaded()
-    # iterate over backends if not in cache (or expired)
+
+    # Iterate over backends if not in cache (or expired)
     for secrets_backend in backends:
         try:
-            var_val = secrets_backend.get_variable(key=key)
+            var_val = call_secrets_backend_method(
+                secrets_backend.get_variable, team_name=_current_team_name, key=key
+            )
             if var_val is not None:
-                if deserialize_json:
-                    import json
-
-                    var_val = json.loads(var_val)
-                if isinstance(var_val, str):
-                    mask_secret(var_val, key)
-                return var_val
+                # Save raw value before deserialization to maintain cache consistency
+                SecretCache.save_variable(key, var_val, team_name=_current_team_name)
+                return _mask_and_deserialize_variable(var_val, key, deserialize_json)
+        except AirflowSecretsBackendAccessDenied:
+            # Authoritative deny — must NOT fall through to a less-restrictive backend.
+            raise
         except Exception:
             log.exception(
                 "Unable to retrieve variable from secrets backend (%s). Checking subsequent secrets backend.",
                 type(secrets_backend).__name__,
             )
 
-    if backends:
-        log.debug(
-            "Variable not found in any of the configured Secrets Backends. Trying to retrieve from API server",
-            key=key,
-        )
+    # If no backend found the variable, raise a not found error (mirrors _get_connection)
+    from airflow.sdk.exceptions import AirflowRuntimeError, ErrorType
 
-    # TODO: This should probably be moved to a separate module like `airflow.sdk.execution_time.comms`
-    #   or `airflow.sdk.execution_time.variable`
-    #   A reason to not move it to `airflow.sdk.execution_time.comms` is that it
-    #   will make that module depend on Task SDK, which is not ideal because we intend to
-    #   keep Task SDK as a separate package than execution time mods.
-    from airflow.sdk.execution_time.comms import ErrorResponse, GetVariable
+    raise AirflowRuntimeError(
+        ErrorResponse(error=ErrorType.VARIABLE_NOT_FOUND, detail={"message": f"Variable {key} not found"})
+    )
+
+
+async def _async_get_variable(key: str, deserialize_json: bool) -> Any:
+    from airflow.sdk.execution_time.cache import SecretCache
+    from airflow.sdk.execution_time.supervisor import ensure_secrets_backend_loaded
+
+    # Check cache first
+    try:
+        var_val = SecretCache.get_variable(key, team_name=_current_team_name)
+        if var_val is not None:
+            return await _async_mask_and_deserialize_variable(var_val, key, deserialize_json)
+    except SecretCache.NotPresentException:
+        pass  # Continue to check backends
+
+    backends = ensure_secrets_backend_loaded()
+
+    # Iterate over backends if not in cache (or expired)
+    for secrets_backend in backends:
+        try:
+            async_method = getattr(secrets_backend, "aget_variable", None)
+            if async_method is not None:
+                var_val = await call_secrets_backend_method(
+                    async_method, team_name=_current_team_name, key=key
+                )
+            else:
+                var_val = await asyncio.to_thread(
+                    call_secrets_backend_method,
+                    secrets_backend.get_variable,
+                    team_name=_current_team_name,
+                    key=key,
+                )
+            if var_val is not None:
+                # Save raw value before deserialization to maintain cache consistency
+                SecretCache.save_variable(key, var_val, team_name=_current_team_name)
+                return await _async_mask_and_deserialize_variable(var_val, key, deserialize_json)
+        except AirflowSecretsBackendAccessDenied:
+            # Authoritative deny — must NOT fall through to a less-restrictive backend.
+            raise
+        except Exception:
+            log.exception(
+                "Unable to retrieve variable from secrets backend (%s). Checking subsequent secrets backend.",
+                type(secrets_backend).__name__,
+            )
+
+    # If no backend found the variable, raise a not found error (mirrors _get_connection)
+    from airflow.sdk.exceptions import AirflowRuntimeError, ErrorType
+
+    raise AirflowRuntimeError(
+        ErrorResponse(
+            error=ErrorType.VARIABLE_NOT_FOUND,
+            detail={"message": f"Variable {key} not found"},
+        )
+    )
+
+
+_VARIABLE_KEYS_PAGE_SIZE = 1000
+
+
+def _get_variable_keys(prefix: str | None = None) -> list[str]:
+    from airflow.sdk.exceptions import AirflowRuntimeError
     from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
 
-    msg = SUPERVISOR_COMMS.send(GetVariable(key=key))
+    all_keys: list[str] = []
+    offset = 0
+    while True:
+        msg = SUPERVISOR_COMMS.send(
+            GetVariableKeys(prefix=prefix, limit=_VARIABLE_KEYS_PAGE_SIZE, offset=offset)
+        )
+        if isinstance(msg, ErrorResponse):
+            raise AirflowRuntimeError(msg)
+        if not isinstance(msg, VariableKeysResult):
+            raise TypeError(f"Unexpected response type for GetVariableKeys: {type(msg).__name__}")
+        all_keys.extend(msg.keys)
+        if len(msg.keys) < _VARIABLE_KEYS_PAGE_SIZE:
+            break
+        offset += len(msg.keys)
+    return all_keys
 
-    if isinstance(msg, ErrorResponse):
-        raise AirflowRuntimeError(msg)
 
-    if TYPE_CHECKING:
-        assert isinstance(msg, VariableResult)
-    variable = _convert_variable_result_to_variable(msg, deserialize_json)
-    return variable.value
+async def _async_get_variable_keys(prefix: str | None = None) -> list[str]:
+    from airflow.sdk.exceptions import AirflowRuntimeError
+    from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+    all_keys: list[str] = []
+    offset = 0
+    while True:
+        msg = await SUPERVISOR_COMMS.asend(
+            GetVariableKeys(prefix=prefix, limit=_VARIABLE_KEYS_PAGE_SIZE, offset=offset)
+        )
+        if isinstance(msg, ErrorResponse):
+            raise AirflowRuntimeError(msg)
+        if not isinstance(msg, VariableKeysResult):
+            raise TypeError(f"Unexpected response type for GetVariableKeys: {type(msg).__name__}")
+        all_keys.extend(msg.keys)
+        if len(msg.keys) < _VARIABLE_KEYS_PAGE_SIZE:
+            break
+        offset += len(msg.keys)
+    return all_keys
+
+
+_SET_VARIABLE_NONE_DEPRECATION = (
+    "Setting a Variable to None is deprecated and will be an error in a future release. "
+    "It stores the string 'None'. Pass that string explicitly to keep this behavior, "
+    "or use serialize_json=True to store a JSON null."
+)
 
 
 def _set_variable(key: str, value: Any, description: str | None = None, serialize_json: bool = False) -> None:
@@ -219,19 +561,24 @@ def _set_variable(key: str, value: Any, description: str | None = None, serializ
     #   keep Task SDK as a separate package than execution time mods.
     import json
 
-    from airflow.sdk.execution_time.comms import PutVariable
+    from airflow.sdk.execution_time.cache import SecretCache
+    from airflow.sdk.execution_time.secrets.execution_api import ExecutionAPISecretsBackend
     from airflow.sdk.execution_time.supervisor import ensure_secrets_backend_loaded
     from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
 
     # check for write conflicts on the worker
     for secrets_backend in ensure_secrets_backend_loaded():
+        if isinstance(secrets_backend, ExecutionAPISecretsBackend):
+            continue
         try:
-            var_val = secrets_backend.get_variable(key=key)
+            var_val = call_secrets_backend_method(
+                secrets_backend.get_variable, team_name=_current_team_name, key=key
+            )
             if var_val is not None:
                 _backend_name = type(secrets_backend).__name__
                 log.warning(
                     "The variable %s is defined in the %s secrets backend, which takes "
-                    "precedence over reading from the database. The value in the database will be "
+                    "precedence over reading from the API Server. The value from the API Server will be "
                     "updated, but to read it you have to delete the conflicting variable "
                     "from %s",
                     key,
@@ -250,7 +597,76 @@ def _set_variable(key: str, value: Any, description: str | None = None, serializ
     except Exception as e:
         log.exception(e)
 
+    if value is None:
+        warnings.warn(_SET_VARIABLE_NONE_DEPRECATION, DeprecatedVariableNoneValueWarning, stacklevel=3)
+        value = str(value)  # Keep storing "None", as Airflow always has.
+
     SUPERVISOR_COMMS.send(PutVariable(key=key, value=value, description=description))
+
+    # Invalidate cache after setting the variable
+    SecretCache.invalidate_variable(key, team_name=_current_team_name)
+
+
+async def _async_set_variable(
+    key: str,
+    value: Any,
+    description: str | None = None,
+    serialize_json: bool = False,
+) -> None:
+    # TODO: This should probably be moved to a separate module like `airflow.sdk.execution_time.comms`
+    #   or `airflow.sdk.execution_time.variable`
+    #   A reason to not move it to `airflow.sdk.execution_time.comms` is that it
+    #   will make that module depend on Task SDK, which is not ideal because we intend to
+    #   keep Task SDK as a separate package than execution time mods.
+    from airflow.sdk.execution_time.cache import SecretCache
+    from airflow.sdk.execution_time.secrets.execution_api import (
+        ExecutionAPISecretsBackend,
+    )
+    from airflow.sdk.execution_time.supervisor import ensure_secrets_backend_loaded
+    from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+    # check for write conflicts on the worker
+    for secrets_backend in ensure_secrets_backend_loaded():
+        if isinstance(secrets_backend, ExecutionAPISecretsBackend):
+            continue
+        try:
+            var_val = await asyncio.to_thread(
+                call_secrets_backend_method,
+                secrets_backend.get_variable,
+                team_name=_current_team_name,
+                key=key,
+            )
+            if var_val is not None:
+                _backend_name = type(secrets_backend).__name__
+                log.warning(
+                    "The variable %s is defined in the %s secrets backend, which takes "
+                    "precedence over reading from the API Server. The value from the API Server will be "
+                    "updated, but to read it you have to delete the conflicting variable "
+                    "from %s",
+                    key,
+                    _backend_name,
+                    _backend_name,
+                )
+        except Exception:
+            log.exception(
+                "Unable to retrieve variable from secrets backend (%s). Checking subsequent secrets backend.",
+                type(secrets_backend).__name__,
+            )
+
+    try:
+        if serialize_json:
+            value = json.dumps(value, indent=2)
+    except Exception as e:
+        log.exception(e)
+
+    if value is None:
+        warnings.warn(_SET_VARIABLE_NONE_DEPRECATION, DeprecatedVariableNoneValueWarning, stacklevel=3)
+        value = str(value)  # Keep storing "None", as Airflow always has.
+
+    await SUPERVISOR_COMMS.asend(PutVariable(key=key, value=value, description=description))
+
+    # Invalidate cache after setting the variable
+    SecretCache.invalidate_variable(key, team_name=_current_team_name)
 
 
 def _delete_variable(key: str) -> None:
@@ -259,12 +675,32 @@ def _delete_variable(key: str) -> None:
     #   A reason to not move it to `airflow.sdk.execution_time.comms` is that it
     #   will make that module depend on Task SDK, which is not ideal because we intend to
     #   keep Task SDK as a separate package than execution time mods.
-    from airflow.sdk.execution_time.comms import DeleteVariable
+    from airflow.sdk.execution_time.cache import SecretCache
     from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
 
     msg = SUPERVISOR_COMMS.send(DeleteVariable(key=key))
     if TYPE_CHECKING:
         assert isinstance(msg, OKResponse)
+
+    # Invalidate cache after deleting the variable
+    SecretCache.invalidate_variable(key, team_name=_current_team_name)
+
+
+async def _async_delete_variable(key: str) -> None:
+    # TODO: This should probably be moved to a separate module like `airflow.sdk.execution_time.comms`
+    #   or `airflow.sdk.execution_time.variable`
+    #   A reason to not move it to `airflow.sdk.execution_time.comms` is that it
+    #   will make that module depend on Task SDK, which is not ideal because we intend to
+    #   keep Task SDK as a separate package than execution time mods.
+    from airflow.sdk.execution_time.cache import SecretCache
+    from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+    msg = await SUPERVISOR_COMMS.asend(DeleteVariable(key=key))
+    if TYPE_CHECKING:
+        assert isinstance(msg, OKResponse)
+
+    # Invalidate cache after deleting the variable
+    SecretCache.invalidate_variable(key, team_name=_current_team_name)
 
 
 class ConnectionAccessor:
@@ -284,6 +720,9 @@ class ConnectionAccessor:
         # All instances of ConnectionAccessor are equal since it is a stateless dynamic accessor
         return True
 
+    def __hash__(self):
+        return hash(self.__class__.__name__)
+
     def get(self, conn_id: str, default_conn: Any = None) -> Any:
         try:
             return _get_connection(conn_id)
@@ -291,6 +730,8 @@ class ConnectionAccessor:
             if e.error.error == ErrorType.CONNECTION_NOT_FOUND:
                 return default_conn
             raise
+        except AirflowNotFoundException:
+            return default_conn
 
 
 class VariableAccessor:
@@ -304,6 +745,9 @@ class VariableAccessor:
             return False
         # All instances of VariableAccessor are equal since it is a stateless dynamic accessor
         return True
+
+    def __hash__(self):
+        return hash(self.__class__.__name__)
 
     def __repr__(self) -> str:
         return "<VariableAccessor (dynamic access)>"
@@ -320,10 +764,481 @@ class VariableAccessor:
             raise
 
 
+@cache
+def _get_worker_state_store_backend() -> BaseStoreBackend | None:
+    """Return the configured worker-side state backend, instantiated once and cached."""
+    class_name = conf.get("workers", "state_store_backend", fallback="")
+    if not class_name:
+        return None
+    from airflow.sdk._shared.module_loading import import_string
+
+    try:
+        return import_string(class_name)()
+    except (ImportError, AttributeError) as e:
+        raise ValueError(
+            f"Could not load worker state backend {class_name!r}. "
+            f"Check the [workers] state_backend config value. Error: {e}"
+        ) from e
+
+
+class TaskStateStoreAccessor:
+    """Accessor for task store scoped to the current task instance. Available as ``context['task_state_store']`` at task execution time."""
+
+    def __init__(self, ti_id: UUID, scope: TaskScope, stats_tags: dict[str, str] | None = None) -> None:
+        self._ti_id = ti_id
+        self._scope = scope
+        self._stats_tags = stats_tags or {}
+
+    def _incr(self, event: str) -> None:
+        stats.incr(f"task_state_store.{event}", tags=self._stats_tags)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, TaskStateStoreAccessor):
+            return False
+        return self._ti_id == other._ti_id
+
+    def __hash__(self) -> int:
+        return hash(self._ti_id)
+
+    def __repr__(self) -> str:
+        return f"<TaskStateStoreAccessor ti_id={self._ti_id}>"
+
+    # TODO: ``__getattr__`` for jinja template access like ``{{ task_store.job_id }}``
+    # is not implemented yet cos it's unclear whether task state values will be
+    # used in templates.
+
+    def get(self, key: str, default: JsonValue = None) -> JsonValue:
+        """
+        Return the stored value, or ``default`` if the key does not exist.
+
+        Supported types: ``str``, ``int``, ``float``, ``bool``, ``list``, ``dict``.
+        ``datetime`` is not JSON-serializable; store it as ``value.isoformat()`` and
+        parse it back with ``datetime.fromisoformat(result)``.
+        """
+        from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+        resp = SUPERVISOR_COMMS.send(GetTaskStateStore(ti_id=self._ti_id, key=key))
+        return self._extract_get_response(resp, key, default)
+
+    async def aget(self, key: str, default: JsonValue = None) -> JsonValue:
+        """Async version of :meth:`get` that awaits instead of blocking the event loop."""
+        from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+        resp = await SUPERVISOR_COMMS.asend(GetTaskStateStore(ti_id=self._ti_id, key=key))
+        return self._extract_get_response(resp, key, default)
+
+    def _extract_get_response(self, resp: Any, key: str, default: JsonValue) -> JsonValue:
+        if isinstance(resp, ErrorResponse) and resp.error != ErrorType.TASK_STORE_NOT_FOUND:
+            raise AirflowRuntimeError(resp)
+        self._incr("read_found" if isinstance(resp, TaskStateStoreResult) else "read_absent")
+        if isinstance(resp, TaskStateStoreResult):
+            stored = resp.value
+            backend = _get_worker_state_store_backend()
+            if backend is not None and isinstance(stored, dict) and (ref := _unwrap_external_ref(stored)):
+                # unwrap the marker to get the ref, and retrieve the actual value from the backend using the ref
+                return backend.deserialize_task_state_store_from_ref(ref)
+            if backend is not None:
+                log.warning(
+                    "Task store key %r was not written through the configured state backend — returning raw "
+                    "stored value. To use the backend, ensure the task that wrote this key had the same "
+                    "backend configured.",
+                    key,
+                )
+            return stored
+        return default
+
+    def set(self, key: str, value: JsonValue, *, retention: timedelta | None = None) -> None:
+        """
+        Write or overwrite the value for the given key.
+
+        ``value`` must not be ``None``.
+
+        ``retention`` is an optional key that controls when this key expires:
+
+        - ``timedelta(...)`` — expire after the given duration (e.g. ``timedelta(hours=6)``).
+        - ``NEVER_EXPIRE`` — key never expires, regardless of the global config and is skipped by garbage collection.
+        - ``None`` (default) — use the global ``[state_store] default_retention_days`` config.
+        """
+        from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+        SUPERVISOR_COMMS.send(self._build_set_message(key, value, retention))
+        self._incr("write")
+
+    async def aset(self, key: str, value: JsonValue, *, retention: timedelta | None = None) -> None:
+        """Async version of :meth:`set` that awaits instead of blocking the event loop."""
+        from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+        await SUPERVISOR_COMMS.asend(self._build_set_message(key, value, retention))
+        self._incr("write")
+
+    def _build_set_message(
+        self, key: str, value: JsonValue, retention: timedelta | None
+    ) -> SetTaskStateStore:
+        if value is None:
+            raise ValueError("Cannot set value as None")
+
+        # expires_at is always resolved on the worker in UTC before being sent.
+        now = datetime.now(tz=UTC)
+        if retention is NEVER_EXPIRE:
+            expires_at = None
+        elif retention is not None:
+            expires_at = now + retention
+        else:
+            days = conf.getint("state_store", "default_retention_days")
+            if days < 0:
+                raise ValueError(
+                    f"[state_store] default_retention_days must be >= 0, got {days}. "
+                    "Set to 0 to disable expiry."
+                )
+            expires_at = None if days == 0 else now + timedelta(days=days)
+
+        # if custom backend is configured, store the value on the custom backend, and return the reference
+        # to the stored value to store in the DB
+        backend = _get_worker_state_store_backend()
+        stored: JsonValue = value
+        if backend is not None:
+            ref: str = backend.serialize_task_state_store_to_ref(value=value, key=key, scope=self._scope)
+            # wrap the value with a marker to indicate that it's stored externally, and include the ref to the external storage
+            stored = _wrap_external_ref(ref)
+
+        msg = SetTaskStateStore(ti_id=self._ti_id, key=key, value=stored, expires_at=expires_at)
+
+        _warn_if_oversized("Task", key, stored)
+
+        return msg
+
+    def delete(self, key: str) -> None:
+        """Delete a single key. No-op if the key does not exist."""
+        from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+        # cleanup the DB ref first, if backend cleanup fails after this, the ref is gone and
+        # deterministic keys are recoverable on next set().
+        SUPERVISOR_COMMS.send(DeleteTaskStateStore(ti_id=self._ti_id, key=key))
+        self._incr("delete")
+        backend = _get_worker_state_store_backend()
+        if backend is not None:
+            backend.delete(self._scope, key)
+
+    async def adelete(self, key: str) -> None:
+        """Async version of :meth:`delete` that awaits instead of blocking the event loop."""
+        from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+        await SUPERVISOR_COMMS.asend(DeleteTaskStateStore(ti_id=self._ti_id, key=key))
+        self._incr("delete")
+        backend = _get_worker_state_store_backend()
+        if backend is not None:
+            await backend.adelete(self._scope, key)
+
+    def clear(self) -> None:
+        """Delete all keys for this task instance."""
+        from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+        # cleanup the DB ref first, if backend cleanup fails after this, the ref is gone and
+        # deterministic keys are recoverable on next set().
+        SUPERVISOR_COMMS.send(ClearTaskStateStore(ti_id=self._ti_id))
+        self._incr("clear")
+        backend = _get_worker_state_store_backend()
+        if backend is not None:
+            backend.clear(self._scope)
+
+    async def aclear(self) -> None:
+        """Async version of :meth:`clear` that awaits instead of blocking the event loop."""
+        from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+        await SUPERVISOR_COMMS.asend(ClearTaskStateStore(ti_id=self._ti_id))
+        self._incr("clear")
+        backend = _get_worker_state_store_backend()
+        if backend is not None:
+            await backend.aclear(self._scope)
+
+
+class AssetStateStoreAccessor:
+    """
+    Accessor for asset store scoped to a single asset.
+
+    Obtained via ``context['asset_state_store'][MY_ASSET]`` or, as sugar for single-inlet
+    tasks, directly as ``context['asset_state_store']``.
+    """
+
+    def __init__(
+        self, *, name: str | None = None, uri: str | None = None, stats_tags: dict[str, str] | None = None
+    ) -> None:
+        if not name and not uri:
+            raise ValueError("Either `name` or `uri` must be provided")
+        self._name = name
+        self._uri = uri
+        self._stats_tags = stats_tags or {}
+
+    def _incr(self, event: str) -> None:
+        stats.incr(f"asset_state_store.{event}", tags=self._stats_tags)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, AssetStateStoreAccessor):
+            return False
+        return self._name == other._name and self._uri == other._uri
+
+    def __hash__(self) -> int:
+        return hash((self._name, self._uri))
+
+    def __repr__(self) -> str:
+        if self._name is not None:
+            return f"<AssetStateStoreAccessor name={self._name!r}>"
+        return f"<AssetStateStoreAccessor uri={self._uri!r}>"
+
+    def get(self, key: str, default: JsonValue = None) -> JsonValue:
+        """Return the stored value, or ``default`` if the key does not exist."""
+        from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+        resp = SUPERVISOR_COMMS.send(self._build_get_message(key))
+        return self._extract_get_response(resp, key, default)
+
+    async def aget(self, key: str, default: JsonValue = None) -> JsonValue:
+        """Async version of `get` that awaits instead of blocking the event loop."""
+        from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+        resp = await SUPERVISOR_COMMS.asend(self._build_get_message(key))
+        return self._extract_get_response(resp, key, default)
+
+    def _build_get_message(self, key: str) -> ToSupervisor:
+        msg: ToSupervisor
+        if self._name:
+            msg = GetAssetStateStoreByName(name=self._name, key=key)
+        elif self._uri:
+            msg = GetAssetStateStoreByUri(uri=self._uri, key=key)
+        return msg
+
+    def _extract_get_response(self, resp: Any, key: str, default: JsonValue) -> JsonValue:
+        if isinstance(resp, ErrorResponse) and resp.error != ErrorType.ASSET_STORE_NOT_FOUND:
+            raise AirflowRuntimeError(resp)
+        self._incr("read_found" if isinstance(resp, AssetStateStoreResult) else "read_absent")
+        if isinstance(resp, AssetStateStoreResult):
+            stored = resp.value
+            backend = _get_worker_state_store_backend()
+            if backend is not None and isinstance(stored, dict) and (ref := _unwrap_external_ref(stored)):
+                # unwrap the marker to get the ref, and retrieve the actual value from the backend using the ref
+                return backend.deserialize_asset_state_store_from_ref(ref)
+            if backend is not None:
+                log.warning(
+                    "Asset store key %r for asset %r was not written through the configured state backend — "
+                    "returning raw stored value. To use the backend, ensure the task that wrote this key had "
+                    "the same backend configured.",
+                    key,
+                    self._name or self._uri,
+                )
+            return stored
+        return default
+
+    def set(self, key: str, value: JsonValue) -> None:
+        """Write or overwrite the value for the given key. ``value`` must not be ``None``."""
+        from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+        SUPERVISOR_COMMS.send(self._build_set_message(key, value))
+        self._incr("write")
+
+    async def aset(self, key: str, value: JsonValue) -> None:
+        """Async version of `set` that awaits instead of blocking the event loop."""
+        from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+        await SUPERVISOR_COMMS.asend(self._build_set_message(key, value))
+        self._incr("write")
+
+    def _build_set_message(self, key: str, value: JsonValue) -> ToSupervisor:
+        if value is None:
+            raise ValueError("Cannot set value as None")
+
+        # if custom backend is configured, store the value on the custom backend, and return the reference
+        # to the stored value to store in the DB
+        backend = _get_worker_state_store_backend()
+        stored: JsonValue = value
+        if backend is not None:
+            scope = AssetScope(name=self._name, uri=self._uri)
+            ref = backend.serialize_asset_state_store_to_ref(value=value, key=key, scope=scope)
+            stored = _wrap_external_ref(ref)
+
+        _warn_if_oversized("Asset", key, stored)
+
+        msg: ToSupervisor
+        if self._name:
+            msg = SetAssetStateStoreByName(name=self._name, key=key, value=stored)
+        elif self._uri:
+            msg = SetAssetStateStoreByUri(uri=self._uri, key=key, value=stored)
+        return msg
+
+    def delete(self, key: str) -> None:
+        """Delete a single key. No-op if the key does not exist."""
+        from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+        # DB ref first: if backend cleanup fails after this, the ref is gone and
+        # deterministic keys are recoverable on next set().
+        SUPERVISOR_COMMS.send(self._build_delete_message(key))
+        self._incr("delete")
+        backend = _get_worker_state_store_backend()
+        if backend is not None:
+            backend.delete(AssetScope(name=self._name, uri=self._uri), key)
+
+    async def adelete(self, key: str) -> None:
+        """Async version of `delete` that awaits instead of blocking the event loop."""
+        from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+        await SUPERVISOR_COMMS.asend(self._build_delete_message(key))
+        self._incr("delete")
+        backend = _get_worker_state_store_backend()
+        if backend is not None:
+            await backend.adelete(AssetScope(name=self._name, uri=self._uri), key)
+
+    def _build_delete_message(self, key: str) -> ToSupervisor:
+        msg: ToSupervisor
+        if self._name:
+            msg = DeleteAssetStateStoreByName(name=self._name, key=key)
+        elif self._uri:
+            msg = DeleteAssetStateStoreByUri(uri=self._uri, key=key)
+        return msg
+
+    def clear(self) -> None:
+        """Delete all state keys for this asset."""
+        from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+        # DB ref first, same ordering rationale as delete().
+        SUPERVISOR_COMMS.send(self._build_clear_message())
+        backend = _get_worker_state_store_backend()
+        if backend is not None:
+            backend.clear(AssetScope(name=self._name, uri=self._uri))
+
+    async def aclear(self) -> None:
+        """Async version of `clear` that awaits instead of blocking the event loop."""
+        from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+        await SUPERVISOR_COMMS.asend(self._build_clear_message())
+        backend = _get_worker_state_store_backend()
+        if backend is not None:
+            await backend.aclear(AssetScope(name=self._name, uri=self._uri))
+
+    def _build_clear_message(self) -> ToSupervisor:
+        msg: ToSupervisor
+        if self._name:
+            msg = ClearAssetStateStoreByName(name=self._name)
+        elif self._uri:
+            msg = ClearAssetStateStoreByUri(uri=self._uri)
+        return msg
+
+
+class AssetStateStoreAccessors:
+    """
+    Mapping of asset state accessors for all concrete inlets and outlets of a task.
+
+    Available as ``context['asset_state_store']``. Subscript by asset to get a per asset
+    accessor as: ``context['asset_state_store'][MY_ASSET].get('watermark')``.
+
+    For tasks with exactly one concrete inlet or outlet, the accessor methods (``get``,
+    ``set``, ``delete``, ``clear``, and their async counterparts ``aget``, ``aset``,
+    ``adelete``, ``aclear``) can be called directly without subscripting.
+    """
+
+    def __init__(
+        self, inlets: list, outlets: list | None = None, stats_tags: dict[str, str] | None = None
+    ) -> None:
+        self._by_name: dict[str, AssetStateStoreAccessor] = {}
+        self._by_uri: dict[str, AssetStateStoreAccessor] = {}
+        self._stats_tags = stats_tags
+
+        for inlet in inlets:
+            if isinstance(inlet, (Asset, AssetNameRef)):
+                self._by_name[inlet.name] = AssetStateStoreAccessor(
+                    name=inlet.name, stats_tags=self._stats_tags
+                )
+            elif isinstance(inlet, AssetUriRef):
+                self._by_uri[inlet.uri] = AssetStateStoreAccessor(uri=inlet.uri, stats_tags=self._stats_tags)
+            elif isinstance(inlet, AssetAlias):
+                from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+                resp = SUPERVISOR_COMMS.send(GetAssetsByAlias(alias_name=inlet.name))
+                if isinstance(resp, AssetsByAliasResult):
+                    for asset in resp.assets:
+                        self._by_name[asset.name] = AssetStateStoreAccessor(
+                            name=asset.name, stats_tags=self._stats_tags
+                        )
+
+        for outlet in outlets or []:
+            # AssetAlias outlets are for dynamic event emission, not state access, so skip them
+            if isinstance(outlet, (Asset, AssetNameRef)) and outlet.name not in self._by_name:
+                self._by_name[outlet.name] = AssetStateStoreAccessor(
+                    name=outlet.name, stats_tags=self._stats_tags
+                )
+            elif isinstance(outlet, AssetUriRef) and outlet.uri not in self._by_uri:
+                self._by_uri[outlet.uri] = AssetStateStoreAccessor(
+                    uri=outlet.uri, stats_tags=self._stats_tags
+                )
+
+        self._total = len(self._by_name) + len(self._by_uri)
+
+    def __getitem__(self, key: Asset | AssetNameRef | AssetUriRef) -> AssetStateStoreAccessor:
+        try:
+            if isinstance(key, (Asset, AssetNameRef)):
+                return self._by_name[key.name]
+            if isinstance(key, AssetUriRef):
+                return self._by_uri[key.uri]
+        except KeyError:
+            raise KeyError(f"{key!r} is not in this task's inlets or outlets")
+        raise TypeError(f"Expected Asset, AssetNameRef, or AssetUriRef; got {type(key).__name__}")
+
+    def _single_accessor(self) -> AssetStateStoreAccessor:
+        if self._total != 1:
+            raise ValueError(
+                f"Task has {self._total} concrete inlets and outlets — use context['asset_state_store'][MY_ASSET] to specify which"
+            )
+        if self._by_name:
+            return next(iter(self._by_name.values()))
+        return next(iter(self._by_uri.values()))
+
+    def get(self, key: str, default: JsonValue = None) -> JsonValue:
+        """Return the stored value for the single-inlet or single-outlet task, or ``default`` if not found."""
+        return self._single_accessor().get(key, default)
+
+    async def aget(self, key: str, default: JsonValue = None) -> JsonValue:
+        """Async version of `get` that awaits instead of blocking the event loop."""
+        return await self._single_accessor().aget(key, default)
+
+    def set(self, key: str, value: JsonValue) -> None:
+        """Write or overwrite the value for the single-inlet task."""
+        self._single_accessor().set(key, value)
+
+    async def aset(self, key: str, value: JsonValue) -> None:
+        """Async version of `set` that awaits instead of blocking the event loop."""
+        await self._single_accessor().aset(key, value)
+
+    def delete(self, key: str) -> None:
+        """Delete a single key for the single-inlet task."""
+        self._single_accessor().delete(key)
+
+    async def adelete(self, key: str) -> None:
+        """Async version of `delete` that awaits instead of blocking the event loop."""
+        await self._single_accessor().adelete(key)
+
+    def clear(self) -> None:
+        """Delete all state keys for the single-inlet task."""
+        self._single_accessor().clear()
+
+    async def aclear(self) -> None:
+        """Async version of `clear` that awaits instead of blocking the event loop."""
+        await self._single_accessor().aclear()
+
+    def __repr__(self) -> str:
+        parts = [f"name={k!r}" for k in self._by_name] + [f"uri={k!r}" for k in self._by_uri]
+        return f"<AssetStateStoreAccessors [{', '.join(parts)}]>"
+
+
 class MacrosAccessor:
     """Wrapper to access Macros module lazily."""
 
     _macros_module = None
+    # Class-level defaults so a plain ``MacrosAccessor()`` keeps working and attribute
+    # lookup never falls through to ``__getattr__`` (which would recurse).
+    _team_name: str | None = None
+    _multi_team: bool = False
+
+    def __init__(self, team_name: str | None = None, multi_team: bool = False) -> None:
+        self._team_name = team_name
+        self._multi_team = multi_team
 
     def __getattr__(self, item: str) -> Any:
         # Lazily load Macros module
@@ -331,6 +1246,19 @@ class MacrosAccessor:
             import airflow.sdk.execution_time.macros
 
             self._macros_module = airflow.sdk.execution_time.macros
+
+        if self._multi_team:
+            from airflow.sdk.plugins_manager import get_macro_plugin_teams
+
+            owning_team = get_macro_plugin_teams().get(item)
+            # ``None`` covers both a global plugin and an attribute that is not a plugin
+            # module at all, such as a built-in macro.
+            if owning_team is not None and owning_team != self._team_name:
+                raise AttributeError(
+                    f"Macros of plugin {item!r} belong to team {owning_team!r} and are not "
+                    f"available to this task."
+                )
+
         return getattr(self._macros_module, item)
 
     def __repr__(self) -> str:
@@ -341,11 +1269,14 @@ class MacrosAccessor:
             return False
         return True
 
+    def __hash__(self):
+        return hash(self.__class__.__name__)
+
 
 class _AssetRefResolutionMixin:
-    _asset_ref_cache: dict[AssetRef, AssetUniqueKey] = {}
+    _asset_ref_cache: dict[AssetRef, tuple[AssetUniqueKey, dict[str, JsonValue]]] = {}
 
-    def _resolve_asset_ref(self, ref: AssetRef) -> AssetUniqueKey:
+    def _resolve_asset_ref(self, ref: AssetRef) -> tuple[AssetUniqueKey, dict[str, JsonValue]]:
         with contextlib.suppress(KeyError):
             return self._asset_ref_cache[ref]
 
@@ -360,19 +1291,13 @@ class _AssetRefResolutionMixin:
             raise TypeError(f"Unimplemented asset ref: {type(ref)}")
         unique_key = AssetUniqueKey.from_asset(asset)
         for ref in refs_to_cache:
-            self._asset_ref_cache[ref] = unique_key
-        return unique_key
+            self._asset_ref_cache[ref] = (unique_key, asset.extra)
+        return (unique_key, asset.extra)
 
     # TODO: This is temporary to avoid code duplication between here & airflow/models/taskinstance.py
     @staticmethod
     def _get_asset_from_db(name: str | None = None, uri: str | None = None) -> Asset:
         from airflow.sdk.definitions.asset import Asset
-        from airflow.sdk.execution_time.comms import (
-            ErrorResponse,
-            GetAssetByName,
-            GetAssetByUri,
-            ToSupervisor,
-        )
         from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
 
         msg: ToSupervisor
@@ -397,23 +1322,56 @@ class OutletEventAccessor(_AssetRefResolutionMixin):
     """Wrapper to access an outlet asset event in template."""
 
     key: BaseAssetUniqueKey
-    extra: dict[str, Any] = attrs.Factory(dict)
+    extra: dict[str, JsonValue] = attrs.Factory(dict)
     asset_alias_events: list[AssetAliasEvent] = attrs.field(factory=list)
+    partition_keys: set[str] = attrs.field(factory=set)
 
-    def add(self, asset: Asset | AssetRef, extra: dict[str, Any] | None = None) -> None:
+    # Maximum length mirrors the StringID column width used in the metadata database
+    # (airflow.models.base.ID_LEN = 250).
+    _PARTITION_KEY_MAX_LENGTH: int = 250
+
+    def add_partitions(self, keys: str | list[str]) -> None:
+        """
+        Add one or more partition keys to :attr:`partition_keys`.
+
+        :raises ValueError: If any key is empty/whitespace-only or longer than
+            ``_PARTITION_KEY_MAX_LENGTH`` characters.
+        :raises TypeError: If this accessor is for an asset alias, since partition
+            keys are only attached to concrete asset events, not alias events.
+        """
+        if isinstance(self.key, AssetAliasUniqueKey):
+            raise TypeError(
+                "add_partitions() is not supported on asset alias outlet events; "
+                "partition keys can only be attached to a concrete asset."
+            )
+        if isinstance(keys, str):
+            keys = [keys]
+        for key in keys:
+            if not key.strip():
+                raise ValueError(f"partition_key must not be empty or whitespace-only; got {key!r}.")
+            if len(key) > self._PARTITION_KEY_MAX_LENGTH:
+                raise ValueError(
+                    f"partition_key must be at most {self._PARTITION_KEY_MAX_LENGTH} characters; "
+                    f"got {len(key)}."
+                )
+        self.partition_keys.update(keys)
+
+    def add(self, asset: Asset | AssetRef, extra: dict[str, JsonValue] | None = None) -> None:
         """Add an AssetEvent to an existing Asset."""
         if not isinstance(self.key, AssetAliasUniqueKey):
             return
 
         if isinstance(asset, AssetRef):
-            asset_key = self._resolve_asset_ref(asset)
+            asset_key, asset_extra = self._resolve_asset_ref(asset)
         else:
             asset_key = AssetUniqueKey.from_asset(asset)
+            asset_extra = asset.extra
 
         asset_alias_name = self.key.name
         event = AssetAliasEvent(
             source_alias_name=asset_alias_name,
             dest_asset_key=asset_key,
+            dest_asset_extra=asset_extra,
             extra=extra or {},
         )
         self.asset_alias_events.append(event)
@@ -474,7 +1432,7 @@ class OutletEventAccessors(
         elif isinstance(key, AssetAlias):
             hashable_key = AssetAliasUniqueKey.from_asset_alias(key)
         elif isinstance(key, AssetRef):
-            hashable_key = self._resolve_asset_ref(key)
+            hashable_key, _ = self._resolve_asset_ref(key)
         else:
             raise TypeError(f"Key should be either an asset or an asset alias, not {type(key)}")
 
@@ -484,9 +1442,123 @@ class OutletEventAccessors(
 
 
 @attrs.define(init=False)
+class InletEventsAccessor(Sequence["AssetEventResult"]):
+    _after: datetime | None
+    _before: datetime | None
+    _ascending: bool
+    _limit: int | None
+    _partition_key: str | None
+    _partition_key_regexp_pattern: str | None
+    _extra: dict[str, str]
+    _asset_name: str | None
+    _asset_uri: str | None
+    _alias_name: str | None
+
+    def __init__(
+        self, asset_name: str | None = None, asset_uri: str | None = None, alias_name: str | None = None
+    ):
+        self._asset_name = asset_name
+        self._asset_uri = asset_uri
+        self._alias_name = alias_name
+        self._after = None
+        self._before = None
+        self._ascending = True
+        self._limit = None
+        self._partition_key = None
+        self._partition_key_regexp_pattern = None
+        self._extra: dict[str, str] = {}
+
+    def after(self, after: datetime | str) -> Self:
+        self._after = _AWARE_DATETIME_ADAPTER.validate_python(after)
+        self._reset_cache()
+        return self
+
+    def before(self, before: datetime | str) -> Self:
+        self._before = _AWARE_DATETIME_ADAPTER.validate_python(before)
+        self._reset_cache()
+        return self
+
+    def ascending(self, ascending: bool = True) -> Self:
+        self._ascending = ascending
+        self._reset_cache()
+        return self
+
+    def limit(self, limit: int) -> Self:
+        self._limit = limit
+        self._reset_cache()
+        return self
+
+    def partition_key(self, key: str) -> Self:
+        """Filter by exact partition key match."""
+        self._partition_key = key
+        self._reset_cache()
+        return self
+
+    def partition_key_regexp_pattern(self, pattern: str) -> Self:
+        """Filter by partition key regexp pattern."""
+        self._partition_key_regexp_pattern = pattern
+        self._reset_cache()
+        return self
+
+    def extra(self, key: str, value: str) -> Self:
+        self._extra[key] = value
+        self._reset_cache()
+        return self
+
+    @functools.cached_property
+    def _asset_events(self) -> list[AssetEventResult]:
+        from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+        query_dict: dict[str, Any] = {
+            "after": self._after,
+            "before": self._before,
+            "ascending": self._ascending,
+            "limit": self._limit,
+            "partition_key": self._partition_key,
+            "partition_key_regexp_pattern": self._partition_key_regexp_pattern,
+            "extra": self._extra or None,
+        }
+
+        msg: ToSupervisor
+        if self._alias_name is not None:
+            msg = GetAssetEventByAssetAlias(alias_name=self._alias_name, **query_dict)
+        else:
+            if self._asset_name is None and self._asset_uri is None:
+                raise ValueError("Either asset_name or asset_uri must be provided")
+            msg = GetAssetEventByAsset(name=self._asset_name, uri=self._asset_uri, **query_dict)
+        resp = SUPERVISOR_COMMS.send(msg)
+        if isinstance(resp, ErrorResponse):
+            raise AirflowRuntimeError(resp)
+
+        if TYPE_CHECKING:
+            assert isinstance(resp, AssetEventsResult)
+
+        return list(resp.iter_asset_event_results())
+
+    def _reset_cache(self) -> None:
+        with contextlib.suppress(AttributeError):
+            del self._asset_events
+
+    def __iter__(self) -> Iterator[AssetEventResult]:
+        return iter(self._asset_events)
+
+    def __len__(self) -> int:
+        return len(self._asset_events)
+
+    @overload
+    def __getitem__(self, key: int) -> AssetEventResult: ...
+
+    @overload
+    def __getitem__(self, key: slice) -> Sequence[AssetEventResult]: ...
+
+    def __getitem__(self, key: int | slice) -> AssetEventResult | Sequence[AssetEventResult]:
+        return self._asset_events[key]
+
+
+@attrs.define(init=False)
 class InletEventsAccessors(
     Mapping["int | Asset | AssetAlias | AssetRef", Any],
-    _AssetEventAccessorsMixin[list["AssetEventResult"]],
+    _AssetEventAccessorsMixin[Sequence["AssetEventResult"]],
 ):
     """Lazy mapping of inlet asset event accessors."""
 
@@ -517,17 +1589,12 @@ class InletEventsAccessors(
     def __len__(self) -> int:
         return len(self._inlets)
 
-    def __getitem__(self, key: int | Asset | AssetAlias | AssetRef) -> list[AssetEventResult]:
+    def __getitem__(
+        self,
+        key: int | Asset | AssetAlias | AssetRef,
+    ) -> InletEventsAccessor:
         from airflow.sdk.definitions.asset import Asset
-        from airflow.sdk.execution_time.comms import (
-            ErrorResponse,
-            GetAssetEventByAsset,
-            GetAssetEventByAssetAlias,
-            ToSupervisor,
-        )
-        from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
 
-        msg: ToSupervisor
         if isinstance(key, int):  # Support index access; it's easier for trivial cases.
             obj = self._inlets[key]
             if not isinstance(obj, (Asset, AssetAlias, AssetRef)):
@@ -537,33 +1604,23 @@ class InletEventsAccessors(
 
         if isinstance(obj, Asset):
             asset = self._assets[AssetUniqueKey.from_asset(obj)]
-            msg = GetAssetEventByAsset(name=asset.name, uri=asset.uri)
-        elif isinstance(obj, AssetNameRef):
+            return InletEventsAccessor(asset_name=asset.name, asset_uri=asset.uri)
+        if isinstance(obj, AssetNameRef):
             try:
                 asset = next(a for k, a in self._assets.items() if k.name == obj.name)
             except StopIteration:
                 raise KeyError(obj) from None
-            msg = GetAssetEventByAsset(name=asset.name, uri=None)
-        elif isinstance(obj, AssetUriRef):
+            return InletEventsAccessor(asset_name=asset.name)
+        if isinstance(obj, AssetUriRef):
             try:
                 asset = next(a for k, a in self._assets.items() if k.uri == obj.uri)
             except StopIteration:
                 raise KeyError(obj) from None
-            msg = GetAssetEventByAsset(name=None, uri=asset.uri)
-        elif isinstance(obj, AssetAlias):
+            return InletEventsAccessor(asset_uri=asset.uri)
+        if isinstance(obj, AssetAlias):
             asset_alias = self._asset_aliases[AssetAliasUniqueKey.from_asset_alias(obj)]
-            msg = GetAssetEventByAssetAlias(alias_name=asset_alias.name)
-        else:
-            raise TypeError(f"`key` is of unknown type ({type(key).__name__})")
-
-        resp = SUPERVISOR_COMMS.send(msg)
-        if isinstance(resp, ErrorResponse):
-            raise AirflowRuntimeError(resp)
-
-        if TYPE_CHECKING:
-            assert isinstance(resp, AssetEventsResult)
-
-        return list(resp.iter_asset_event_results())
+            return InletEventsAccessor(alias_name=asset_alias.name)
+        raise TypeError(f"`key` is of unknown type ({type(key).__name__})")
 
 
 @attrs.define
@@ -602,7 +1659,7 @@ class TriggeringAssetEventsAccessor(
         if isinstance(key, Asset):
             hashable_key = AssetUniqueKey.from_asset(key)
         elif isinstance(key, AssetRef):
-            hashable_key = self._resolve_asset_ref(key)
+            hashable_key, _ = self._resolve_asset_ref(key)
         elif isinstance(key, AssetAlias):
             hashable_key = AssetAliasUniqueKey.from_asset_alias(key)
         else:
@@ -614,11 +1671,6 @@ class TriggeringAssetEventsAccessor(
 @cache  # Prevent multiple API access.
 def get_previous_dagrun_success(ti_id: UUID) -> PrevSuccessfulDagRunResponse:
     from airflow.sdk.execution_time import task_runner
-    from airflow.sdk.execution_time.comms import (
-        GetPrevSuccessfulDagRun,
-        PrevSuccessfulDagRunResponse,
-        PrevSuccessfulDagRunResult,
-    )
 
     msg = task_runner.SUPERVISOR_COMMS.send(GetPrevSuccessfulDagRun(ti_id=ti_id))
 
@@ -680,7 +1732,7 @@ def context_to_airflow_vars(context: Mapping[str, Any], in_env_var_format: bool 
     """
     from datetime import datetime
 
-    from airflow import settings
+    from airflow import settings  # noqa: SDK002
 
     params = {}
     if in_env_var_format:
@@ -700,21 +1752,22 @@ def context_to_airflow_vars(context: Mapping[str, Any], in_env_var_format: bool 
         (dag_run, "logical_date", "AIRFLOW_CONTEXT_LOGICAL_DATE"),
         (task_instance, "try_number", "AIRFLOW_CONTEXT_TRY_NUMBER"),
         (dag_run, "run_id", "AIRFLOW_CONTEXT_DAG_RUN_ID"),
+        (dag_run, "team_name", "AIRFLOW_CONTEXT_TEAM_NAME"),
     ]
 
     context_params = settings.get_airflow_context_vars(context)
-    for key, value in context_params.items():
-        if not isinstance(key, str):
-            raise TypeError(f"key <{key}> must be string")
+    for key_raw, value in context_params.items():
+        if not isinstance(key_raw, str):
+            raise TypeError(f"key <{key_raw}> must be string")
         if not isinstance(value, str):
-            raise TypeError(f"value of key <{key}> must be string, not {type(value)}")
+            raise TypeError(f"value of key <{key_raw}> must be string, not {type(value)}")
 
-        if in_env_var_format:
-            if not key.startswith(ENV_VAR_FORMAT_PREFIX):
-                key = ENV_VAR_FORMAT_PREFIX + key.upper()
+        if in_env_var_format and not key_raw.startswith(ENV_VAR_FORMAT_PREFIX):
+            key = ENV_VAR_FORMAT_PREFIX + key_raw.upper()
+        elif not key_raw.startswith(DEFAULT_FORMAT_PREFIX):
+            key = DEFAULT_FORMAT_PREFIX + key_raw
         else:
-            if not key.startswith(DEFAULT_FORMAT_PREFIX):
-                key = DEFAULT_FORMAT_PREFIX + key
+            key = key_raw
         params[key] = value
 
     for subject, attr, mapping_key in ops:

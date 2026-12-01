@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from airflow_breeze.branch_defaults import DEFAULT_AIRFLOW_CONSTRAINTS_BRANCH
-from airflow_breeze.global_constants import ALL_PYTHON_VERSION_TO_PATCH_VERSION
+from airflow_breeze.global_constants import ALL_PYTHON_VERSION_TO_PATCHLEVEL_VERSION
 from airflow_breeze.params.common_build_params import CommonBuildParams
 from airflow_breeze.utils.path_utils import BUILD_CACHE_PATH
 
@@ -63,20 +63,18 @@ class BuildCiParams(CommonBuildParams):
         self._req_arg("AIRFLOW_CONSTRAINTS_REFERENCE", self.airflow_constraints_reference)
         self._req_arg("AIRFLOW_EXTRAS", self.airflow_extras)
         self._req_arg("AIRFLOW_USE_UV", self.use_uv)
-        if self.use_uv:
-            from airflow_breeze.utils.uv_utils import get_uv_timeout
-
-            self._opt_arg("UV_HTTP_TIMEOUT", get_uv_timeout(self))
         self._req_arg("AIRFLOW_VERSION", self.airflow_version)
-        self._req_arg("PYTHON_BASE_IMAGE", self.python_base_image)
+        self._req_arg("BASE_IMAGE", self.python_base_image)
         self._req_arg(
-            "AIRFLOW_PYTHON_VERSION", ALL_PYTHON_VERSION_TO_PATCH_VERSION.get(self.python, self.python)
+            "AIRFLOW_PYTHON_VERSION", ALL_PYTHON_VERSION_TO_PATCHLEVEL_VERSION.get(self.python, self.python)
         )
         if self.upgrade_to_newer_dependencies:
             self._opt_arg("UPGRADE_RANDOM_INDICATOR_STRING", f"{random.randrange(2**32):x}")
         # optional build args
         self._set_common_opt_args()
         self._opt_arg("INSTALL_MYSQL_CLIENT_TYPE", self.install_mysql_client_type)
+        if self._can_use_pinned_os_deps_images() and not self._has_custom_dev_apt_dependencies:
+            self._set_os_deps_image_arg("ci", "CI_OS_DEPS_IMAGE")
         # Convert to build args
         build_args = self._to_build_args()
         # Add cache directive

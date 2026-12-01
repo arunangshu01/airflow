@@ -22,7 +22,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
-from airflow.exceptions import AirflowException
+from airflow.providers.common.compat.sdk import AirflowException
 from airflow.providers.google.cloud.hooks.datastore import DatastoreHook
 from airflow.providers.google.cloud.hooks.gcs import GCSHook
 from airflow.providers.google.cloud.links.datastore import (
@@ -34,7 +34,7 @@ from airflow.providers.google.common.hooks.base_google import PROVIDE_PROJECT_ID
 from airflow.providers.google.common.links.storage import StorageLink
 
 if TYPE_CHECKING:
-    from airflow.utils.context import Context
+    from airflow.providers.common.compat.sdk import Context
 
 
 class CloudDatastoreExportEntitiesOperator(GoogleCloudBaseOperator):
@@ -78,6 +78,8 @@ class CloudDatastoreExportEntitiesOperator(GoogleCloudBaseOperator):
         "entity_filter",
         "labels",
         "impersonation_chain",
+        "datastore_conn_id",
+        "cloud_storage_conn_id",
     )
     operator_extra_links = (StorageLink(),)
 
@@ -182,6 +184,7 @@ class CloudDatastoreImportEntitiesOperator(GoogleCloudBaseOperator):
         "entity_filter",
         "labels",
         "impersonation_chain",
+        "datastore_conn_id",
     )
     operator_extra_links = (CloudDatastoreImportExportLink(),)
 
@@ -267,6 +270,7 @@ class CloudDatastoreAllocateIdsOperator(GoogleCloudBaseOperator):
     template_fields: Sequence[str] = (
         "partial_keys",
         "impersonation_chain",
+        "gcp_conn_id",
     )
     operator_extra_links = (CloudDatastoreEntitiesLink(),)
 
@@ -332,6 +336,7 @@ class CloudDatastoreBeginTransactionOperator(GoogleCloudBaseOperator):
     template_fields: Sequence[str] = (
         "transaction_options",
         "impersonation_chain",
+        "gcp_conn_id",
     )
 
     def __init__(
@@ -389,6 +394,7 @@ class CloudDatastoreCommitOperator(GoogleCloudBaseOperator):
     template_fields: Sequence[str] = (
         "body",
         "impersonation_chain",
+        "gcp_conn_id",
     )
     operator_extra_links = (CloudDatastoreEntitiesLink(),)
 
@@ -454,6 +460,7 @@ class CloudDatastoreRollbackOperator(GoogleCloudBaseOperator):
     template_fields: Sequence[str] = (
         "transaction",
         "impersonation_chain",
+        "gcp_conn_id",
     )
 
     def __init__(
@@ -510,6 +517,7 @@ class CloudDatastoreRunQueryOperator(GoogleCloudBaseOperator):
     template_fields: Sequence[str] = (
         "body",
         "impersonation_chain",
+        "gcp_conn_id",
     )
 
     def __init__(
@@ -566,6 +574,7 @@ class CloudDatastoreGetOperationOperator(GoogleCloudBaseOperator):
     template_fields: Sequence[str] = (
         "name",
         "impersonation_chain",
+        "gcp_conn_id",
     )
 
     def __init__(
@@ -617,6 +626,7 @@ class CloudDatastoreDeleteOperationOperator(GoogleCloudBaseOperator):
     template_fields: Sequence[str] = (
         "name",
         "impersonation_chain",
+        "gcp_conn_id",
     )
 
     def __init__(

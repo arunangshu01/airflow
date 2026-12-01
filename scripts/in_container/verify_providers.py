@@ -47,6 +47,8 @@ ALL_DEPENDENCIES = json.loads(GENERATED_PROVIDERS_DEPENDENCIES_FILE.read_text())
 USE_AIRFLOW_VERSION = os.environ.get("USE_AIRFLOW_VERSION") or ""
 IS_AIRFLOW_VERSION_PROVIDED = re.match(r"^(\d+)\.(\d+)\.(\d+)\S*$", USE_AIRFLOW_VERSION)
 
+SKIP_IMPORTING_PACKAGES: list[str] = []
+
 
 class EntityType(Enum):
     Operators = "Operators"
@@ -177,6 +179,12 @@ def import_all_classes(
                 if print_skips:
                     console.print(f"Skipping module: {modinfo.name}")
                 continue
+
+            if modinfo.name in SKIP_IMPORTING_PACKAGES:
+                if print_skips:
+                    console.print(f"Skipping module: {modinfo.name}")
+                continue
+
             if print_imports:
                 package_to_print = modinfo.name.rpartition(".")[0]
                 if package_to_print not in printed_packages:

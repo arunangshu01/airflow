@@ -32,14 +32,12 @@ from azure.mgmt.containerinstance.models import (
     Event,
 )
 
-from airflow.exceptions import AirflowException
+from airflow.exceptions import TaskDeferred
+from airflow.providers.common.compat.sdk import AirflowException
 from airflow.providers.microsoft.azure.operators.container_instances import AzureContainerInstancesOperator
+from airflow.providers.microsoft.azure.triggers.container_instance import AzureContainerInstanceTrigger
 
-try:
-    from airflow.sdk.definitions.context import Context
-except ImportError:
-    # TODO: Remove once provider drops support for Airflow 2
-    from airflow.utils.context import Context
+from tests_common.test_utils.compat import Context
 
 
 def make_mock_cg(container_state, events=None):
@@ -584,6 +582,495 @@ class TestACIOperator:
         assert called_cg_container.name == "container-name"
         assert called_cg_container.image == "container-image"
 
+        assert aci_mock.return_value.delete.call_count == 1
+
+    @mock.patch("airflow.providers.microsoft.azure.operators.container_instances.AzureContainerInstanceHook")
+    def test_execute_with_identity(self, aci_mock):
+        identity = MagicMock()
+
+        aci_mock.return_value.get_state.return_value = make_mock_container(
+            state="Terminated", exit_code=0, detail_status="test"
+        )
+        aci_mock.return_value.exists.return_value = False
+
+        aci = AzureContainerInstancesOperator(
+            ci_conn_id=None,
+            registry_conn_id=None,
+            resource_group="resource-group",
+            name="container-name",
+            image="container-image",
+            region="region",
+            task_id="task",
+            identity=identity,
+        )
+        aci.execute(None)
+        assert aci_mock.return_value.create_or_update.call_count == 1
+        (_, _, called_cg), _ = aci_mock.return_value.create_or_update.call_args
+
+        assert called_cg.identity == identity
+
+    @mock.patch("airflow.providers.microsoft.azure.operators.container_instances.AzureContainerInstanceHook")
+    def test_execute_with_identity_dict(self, aci_mock):
+        # New test: pass a dict and verify operator converts it to ContainerGroupIdentity
+        resource_id = "/subscriptions/00000000-0000-0000-0000-00000000000/resourceGroups/my_rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/my_identity"
+        identity_dict = {
+            "type": "UserAssigned",
+            "resource_ids": [resource_id],
+        }
+
+        aci_mock.return_value.get_state.return_value = make_mock_container(
+            state="Terminated", exit_code=0, detail_status="test"
+        )
+
+        aci_mock.return_value.exists.return_value = False
+
+        aci = AzureContainerInstancesOperator(
+            ci_conn_id=None,
+            registry_conn_id=None,
+            resource_group="resource-group",
+            name="container-name",
+            image="container-image",
+            region="region",
+            task_id="task",
+            identity=identity_dict,
+        )
+        aci.execute(None)
+        assert aci_mock.return_value.create_or_update.call_count == 1
+        (_, _, called_cg), _ = aci_mock.return_value.create_or_update.call_args
+
+        # verify the operator converted dict -> ContainerGroupIdentity with proper mapping
+        assert hasattr(called_cg, "identity")
+        assert called_cg.identity is not None
+        # user_assigned_identities should contain the resource id as a key
+        assert resource_id in (called_cg.identity.user_assigned_identities or {})
+
+    @mock.patch(
+        "airflow.providers.microsoft.azure.operators.container_instances.AzureContainerInstanceHook",
+        autospec=True,
+    )
+    def test_execute_deferrable_defers_unconditionally(self, aci_mock):
+        """When deferrable=True, defer() is called immediately after create_or_update."""
+        aci_mock.return_value.exists.return_value = False
+
+        aci = AzureContainerInstancesOperator(
+            ci_conn_id="azure_default",
+            registry_conn_id=None,
+            resource_group="resource-group",
+            name="container-name",
+            image="container-image",
+            region="region",
+            task_id="task",
+            deferrable=True,
+            polling_interval=10.0,
+        )
+        with pytest.raises(TaskDeferred) as exc_info:
+            aci.execute(None)
+
+        assert aci_mock.return_value.create_or_update.call_count == 1
+        assert isinstance(exc_info.value.trigger, AzureContainerInstanceTrigger)
+        assert exc_info.value.trigger.resource_group == "resource-group"
+        assert exc_info.value.trigger.name == "container-name"
+        assert exc_info.value.trigger.polling_interval == 10.0
+        assert exc_info.value.method_name == "execute_complete"
+        assert aci_mock.return_value.delete.call_count == 0
+        assert aci_mock.return_value.get_state.call_count == 0
+
+    @mock.patch(
+        "airflow.providers.microsoft.azure.operators.container_instances.AzureContainerInstanceHook",
+        autospec=True,
+    )
+    def test_execute_complete_success(self, aci_mock):
+        """execute_complete succeeds, does not raise, and deletes the container group."""
+        aci_mock.return_value.get_logs.return_value = None
+
+        aci = AzureContainerInstancesOperator(
+            ci_conn_id="azure_default",
+            registry_conn_id=None,
+            resource_group="resource-group",
+            name="container-name",
+            image="container-image",
+            region="region",
+            task_id="task",
+            deferrable=True,
+            remove_on_success=True,
+        )
+        result = aci.execute_complete(
+            context=None,
+            event={
+                "status": "success",
+                "exit_code": 0,
+                "detail_status": "Completed",
+                "resource_group": "resource-group",
+                "name": "container-name",
+            },
+        )
+        assert result == 0
+        assert aci_mock.return_value.delete.call_count == 1
+
+    @mock.patch(
+        "airflow.providers.microsoft.azure.operators.container_instances.AzureContainerInstanceHook",
+        autospec=True,
+    )
+    def test_execute_complete_success_with_remove_on_success_false(self, aci_mock):
+        """execute_complete with remove_on_success=False should NOT delete the container."""
+        aci_mock.return_value.get_logs.return_value = None
+
+        aci = AzureContainerInstancesOperator(
+            ci_conn_id="azure_default",
+            registry_conn_id=None,
+            resource_group="resource-group",
+            name="container-name",
+            image="container-image",
+            region="region",
+            task_id="task",
+            deferrable=True,
+            remove_on_success=False,
+        )
+        aci.execute_complete(
+            context=None,
+            event={
+                "status": "success",
+                "exit_code": 0,
+                "detail_status": "Completed",
+                "resource_group": "resource-group",
+                "name": "container-name",
+            },
+        )
+        assert aci_mock.return_value.delete.call_count == 0
+
+    @mock.patch(
+        "airflow.providers.microsoft.azure.operators.container_instances.AzureContainerInstanceHook",
+        autospec=True,
+    )
+    def test_execute_complete_error_event_raises(self, aci_mock):
+        """execute_complete raises RuntimeError when event has status=error."""
+        aci = AzureContainerInstancesOperator(
+            ci_conn_id="azure_default",
+            registry_conn_id=None,
+            resource_group="resource-group",
+            name="container-name",
+            image="container-image",
+            region="region",
+            task_id="task",
+            deferrable=True,
+            remove_on_error=False,
+        )
+        with pytest.raises(RuntimeError, match="Container group failed"):
+            aci.execute_complete(
+                context=None,
+                event={
+                    "status": "error",
+                    "exit_code": 1,
+                    "detail_status": "OOMKilled",
+                    "message": "Container group failed with exit code 1",
+                    "resource_group": "resource-group",
+                    "name": "container-name",
+                },
+            )
+
+    @mock.patch(
+        "airflow.providers.microsoft.azure.operators.container_instances.AzureContainerInstanceHook",
+        autospec=True,
+    )
+    def test_execute_complete_error_event_removes_on_error(self, aci_mock):
+        """execute_complete with remove_on_error=True deletes the container on error."""
+        aci = AzureContainerInstancesOperator(
+            ci_conn_id="azure_default",
+            registry_conn_id=None,
+            resource_group="resource-group",
+            name="container-name",
+            image="container-image",
+            region="region",
+            task_id="task",
+            deferrable=True,
+            remove_on_error=True,
+        )
+        with pytest.raises(RuntimeError):
+            aci.execute_complete(
+                context=None,
+                event={
+                    "status": "error",
+                    "exit_code": 1,
+                    "detail_status": "Failed",
+                    "message": "Container group failed with exit code 1",
+                    "resource_group": "resource-group",
+                    "name": "container-name",
+                },
+            )
+        assert aci_mock.return_value.delete.call_count == 1
+
+    @mock.patch(
+        "airflow.providers.microsoft.azure.operators.container_instances.AzureContainerInstanceHook",
+        autospec=True,
+    )
+    def test_execute_complete_error_event_logs_container_output_before_removal(self, aci_mock, caplog):
+        """On error, the container output is written to the task log before the container group is removed."""
+        calls = []
+        aci_mock.return_value.get_logs.side_effect = lambda *args, **kwargs: (
+            calls.append("get_logs") or ["the real error\n"]
+        )
+        aci_mock.return_value.delete.side_effect = lambda *args, **kwargs: calls.append("delete")
+
+        aci = AzureContainerInstancesOperator(
+            ci_conn_id="azure_default",
+            registry_conn_id=None,
+            resource_group="resource-group",
+            name="container-name",
+            image="container-image",
+            region="region",
+            task_id="task",
+            deferrable=True,
+            remove_on_error=True,
+        )
+        with caplog.at_level("INFO"), pytest.raises(RuntimeError, match="Container group failed"):
+            aci.execute_complete(
+                context=None,
+                event={
+                    "status": "error",
+                    "exit_code": 1,
+                    "detail_status": "Failed",
+                    "message": "Container group failed with exit code 1",
+                    "resource_group": "resource-group",
+                    "name": "container-name",
+                },
+            )
+
+        assert "the real error" in caplog.text
+        assert calls == ["get_logs", "delete"]
+
+    @mock.patch(
+        "airflow.providers.microsoft.azure.operators.container_instances.AzureContainerInstanceHook",
+        autospec=True,
+    )
+    def test_execute_complete_success_logs_container_output(self, aci_mock, caplog):
+        """On success, the container output is written to the task log."""
+        aci_mock.return_value.get_logs.return_value = ["hello from the container\n"]
+
+        aci = AzureContainerInstancesOperator(
+            ci_conn_id="azure_default",
+            registry_conn_id=None,
+            resource_group="resource-group",
+            name="container-name",
+            image="container-image",
+            region="region",
+            task_id="task",
+            deferrable=True,
+        )
+        with caplog.at_level("INFO"):
+            aci.execute_complete(
+                context=None,
+                event={
+                    "status": "success",
+                    "exit_code": 0,
+                    "detail_status": "Completed",
+                    "resource_group": "resource-group",
+                    "name": "container-name",
+                },
+            )
+
+        assert "hello from the container" in caplog.text
+        aci_mock.return_value.get_logs.assert_called_once_with("resource-group", "container-name")
+
+    @mock.patch(
+        "airflow.providers.microsoft.azure.operators.container_instances.AzureContainerInstanceHook",
+        autospec=True,
+    )
+    def test_execute_complete_log_fetch_failure_keeps_container_error(self, aci_mock, caplog):
+        """A failure while fetching logs does not replace the container's own error."""
+        aci_mock.return_value.get_logs.side_effect = Exception("cannot read logs")
+
+        aci = AzureContainerInstancesOperator(
+            ci_conn_id="azure_default",
+            registry_conn_id=None,
+            resource_group="resource-group",
+            name="container-name",
+            image="container-image",
+            region="region",
+            task_id="task",
+            deferrable=True,
+            remove_on_error=False,
+        )
+        with caplog.at_level("WARNING"), pytest.raises(RuntimeError, match="Container group failed"):
+            aci.execute_complete(
+                context=None,
+                event={
+                    "status": "error",
+                    "exit_code": 1,
+                    "detail_status": "Failed",
+                    "message": "Container group failed with exit code 1",
+                    "resource_group": "resource-group",
+                    "name": "container-name",
+                },
+            )
+
+        assert "Failed to fetch logs for container group resource-group/container-name" in caplog.text
+
+    @pytest.mark.parametrize("xcom_all", [True, False])
+    @mock.patch(
+        "airflow.providers.microsoft.azure.operators.container_instances.AzureContainerInstanceHook",
+        autospec=True,
+    )
+    def test_execute_complete_success_log_fetch_failure_fails_task_when_xcom_needs_logs(
+        self, aci_mock, xcom_all
+    ):
+        """On success, if XCom needs the logs and they cannot be read, the task fails instead of pushing []."""
+        aci_mock.return_value.get_logs.side_effect = Exception("cannot read logs")
+
+        aci = AzureContainerInstancesOperator(
+            ci_conn_id="azure_default",
+            registry_conn_id=None,
+            resource_group="resource-group",
+            name="container-name",
+            image="container-image",
+            region="region",
+            task_id="task",
+            deferrable=True,
+            xcom_all=xcom_all,
+        )
+        context = Context(ti=XcomMock())
+        with pytest.raises(Exception, match="cannot read logs"):
+            aci.execute_complete(
+                context=context,
+                event={
+                    "status": "success",
+                    "exit_code": 0,
+                    "detail_status": "Completed",
+                    "resource_group": "resource-group",
+                    "name": "container-name",
+                },
+            )
+
+        assert "logs" not in context["ti"].values
+
+    @mock.patch(
+        "airflow.providers.microsoft.azure.operators.container_instances.AzureContainerInstanceHook",
+        autospec=True,
+    )
+    def test_execute_complete_none_event_raises(self, aci_mock):
+        """execute_complete raises ValueError when event is None."""
+        aci = AzureContainerInstancesOperator(
+            ci_conn_id="azure_default",
+            registry_conn_id=None,
+            resource_group="resource-group",
+            name="container-name",
+            image="container-image",
+            region="region",
+            task_id="task",
+            deferrable=True,
+        )
+        with pytest.raises(ValueError, match="event is None"):
+            aci.execute_complete(context=None, event=None)
+
+    @mock.patch(
+        "airflow.providers.microsoft.azure.operators.container_instances.AzureContainerInstanceHook",
+        autospec=True,
+    )
+    def test_execute_complete_pushes_all_logs_to_xcom(self, aci_mock):
+        """execute_complete pushes all logs to XCom when xcom_all=True."""
+        aci_mock.return_value.get_logs.return_value = ["line1\n", "line2\n"]
+
+        aci = AzureContainerInstancesOperator(
+            ci_conn_id="azure_default",
+            registry_conn_id=None,
+            resource_group="resource-group",
+            name="container-name",
+            image="container-image",
+            region="region",
+            task_id="task",
+            deferrable=True,
+            xcom_all=True,
+            remove_on_success=False,
+        )
+        context = Context(ti=XcomMock())
+        aci.execute_complete(
+            context=context,
+            event={
+                "status": "success",
+                "exit_code": 0,
+                "detail_status": "Completed",
+                "resource_group": "resource-group",
+                "name": "container-name",
+            },
+        )
+        assert context["ti"].xcom_pull(key="logs") == ["line1\n", "line2\n"]
+
+    @mock.patch(
+        "airflow.providers.microsoft.azure.operators.container_instances.AzureContainerInstanceHook",
+        autospec=True,
+    )
+    def test_execute_complete_pushes_last_log_to_xcom(self, aci_mock):
+        """execute_complete pushes only last log line to XCom when xcom_all=False."""
+        aci_mock.return_value.get_logs.return_value = ["line1\n", "line2\n"]
+
+        aci = AzureContainerInstancesOperator(
+            ci_conn_id="azure_default",
+            registry_conn_id=None,
+            resource_group="resource-group",
+            name="container-name",
+            image="container-image",
+            region="region",
+            task_id="task",
+            deferrable=True,
+            xcom_all=False,
+            remove_on_success=False,
+        )
+        context = Context(ti=XcomMock())
+        aci.execute_complete(
+            context=context,
+            event={
+                "status": "success",
+                "exit_code": 0,
+                "detail_status": "Completed",
+                "resource_group": "resource-group",
+                "name": "container-name",
+            },
+        )
+        assert context["ti"].xcom_pull(key="logs") == ["line2\n"]
+
+    @mock.patch(
+        "airflow.providers.microsoft.azure.operators.container_instances.AzureContainerInstanceHook",
+        autospec=True,
+    )
+    def test_execute_remove_on_success_false_sync_path(self, aci_mock):
+        """Non-deferrable: remove_on_success=False should NOT delete the container on success."""
+        terminated_cg = make_mock_container(state="Terminated", exit_code=0, detail_status="test")
+        aci_mock.return_value.get_state.return_value = terminated_cg
+        aci_mock.return_value.exists.return_value = False
+
+        aci = AzureContainerInstancesOperator(
+            ci_conn_id=None,
+            registry_conn_id=None,
+            resource_group="resource-group",
+            name="container-name",
+            image="container-image",
+            region="region",
+            task_id="task",
+            remove_on_success=False,
+        )
+        aci.execute(None)
+        assert aci_mock.return_value.delete.call_count == 0
+
+    @mock.patch(
+        "airflow.providers.microsoft.azure.operators.container_instances.AzureContainerInstanceHook",
+        autospec=True,
+    )
+    def test_execute_remove_on_success_true_sync_path(self, aci_mock):
+        """Non-deferrable: remove_on_success=True (default) deletes the container on success."""
+        terminated_cg = make_mock_container(state="Terminated", exit_code=0, detail_status="test")
+        aci_mock.return_value.get_state.return_value = terminated_cg
+        aci_mock.return_value.exists.return_value = False
+
+        aci = AzureContainerInstancesOperator(
+            ci_conn_id=None,
+            registry_conn_id=None,
+            resource_group="resource-group",
+            name="container-name",
+            image="container-image",
+            region="region",
+            task_id="task",
+            remove_on_success=True,
+        )
+        aci.execute(None)
         assert aci_mock.return_value.delete.call_count == 1
 
 

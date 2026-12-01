@@ -27,7 +27,7 @@ from airflow.providers.google.cloud.hooks.gcs import GCSHook
 from airflow.providers.google.version_compat import BaseOperator
 
 if TYPE_CHECKING:
-    from airflow.utils.context import Context
+    from airflow.providers.common.compat.sdk import Context
 
 
 class GoogleAdsToGcsOperator(BaseOperator):
@@ -61,7 +61,10 @@ class GoogleAdsToGcsOperator(BaseOperator):
         If set as a sequence, the identities from the list must grant
         Service Account Token Creator IAM role to the directly preceding identity, with first
         account from the list granting this role to the originating account (templated).
-    :param api_version: Optional Google Ads API version to use.
+    :param api_version: Optional Google Ads API version to use. If not set, the operator uses the
+        default version of the installed ``google-ads`` library.
+    :param unwrap_single: If True, return the GCS URI as a string instead of a list.
+        Defaults to False for backward compatibility.
     """
 
     template_fields: Sequence[str] = (
@@ -71,6 +74,8 @@ class GoogleAdsToGcsOperator(BaseOperator):
         "bucket",
         "obj",
         "impersonation_chain",
+        "gcp_conn_id",
+        "google_ads_conn_id",
     )
 
     def __init__(
@@ -86,6 +91,7 @@ class GoogleAdsToGcsOperator(BaseOperator):
         gzip: bool = False,
         impersonation_chain: str | Sequence[str] | None = None,
         api_version: str | None = None,
+        unwrap_single: bool = False,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
@@ -99,8 +105,15 @@ class GoogleAdsToGcsOperator(BaseOperator):
         self.gzip = gzip
         self.impersonation_chain = impersonation_chain
         self.api_version = api_version
+        self.unwrap_single = unwrap_single
 
-    def execute(self, context: Context) -> None:
+    def execute(self, context: Context) -> str | list[str]:
+        """
+        Fetch data from Google Ads API and upload CSV to GCS.
+
+        :return: The destination GCS URI of the uploaded CSV file.
+            Returns a string if unwrap_single is True, otherwise returns a list containing the URI.
+        """
         service = GoogleAdsHook(
             gcp_conn_id=self.gcp_conn_id,
             google_ads_conn_id=self.google_ads_conn_id,
@@ -129,3 +142,8 @@ class GoogleAdsToGcsOperator(BaseOperator):
                 gzip=self.gzip,
             )
             self.log.info("%s uploaded to GCS", self.obj)
+
+            gcs_uri = f"gs://{self.bucket}/{self.obj}"
+            if self.unwrap_single:
+                return gcs_uri
+            return [gcs_uri]

@@ -22,27 +22,37 @@ import signal
 import sys
 from collections.abc import Generator
 from datetime import datetime
+from functools import cache
 from multiprocessing.pool import Pool
 from time import sleep
 
 import click
 from click import IntRange
 
-from airflow_breeze.commands.ci_image_commands import rebuild_or_pull_ci_image_if_needed
+from airflow_breeze.commands.ci_image_commands import build_ci_image_if_needed
 from airflow_breeze.commands.common_options import (
+    option_airflow_ui_base_url,
     option_allow_pre_releases,
     option_backend,
+    option_browser,
     option_clean_airflow_installation,
     option_core_integration,
+    option_custom_db_url,
     option_db_reset,
+    option_debug_e2e,
     option_debug_resources,
     option_downgrade_pendulum,
     option_downgrade_sqlalchemy,
     option_dry_run,
+    option_e2e_reporter,
+    option_e2e_timeout,
+    option_e2e_workers,
     option_excluded_providers,
     option_force_lowest_dependencies,
+    option_force_reinstall_deps,
     option_forward_credentials,
     option_github_repository,
+    option_headed,
     option_image_name,
     option_include_success_outputs,
     option_install_airflow_with_constraints,
@@ -52,12 +62,17 @@ from airflow_breeze.commands.common_options import (
     option_no_db_cleanup,
     option_parallelism,
     option_postgres_version,
+    option_project_name,
     option_providers_integration,
     option_python,
     option_run_db_tests_only,
     option_run_in_parallel,
     option_skip_cleanup,
     option_skip_db_tests,
+    option_test_admin_password,
+    option_test_admin_username,
+    option_test_pattern,
+    option_ui_mode,
     option_upgrade_boto,
     option_upgrade_sqlalchemy,
     option_use_airflow_version,
@@ -73,33 +88,50 @@ from airflow_breeze.commands.release_management_commands import option_distribut
 from airflow_breeze.global_constants import (
     ALL_TEST_SUITES,
     ALL_TEST_TYPE,
+    ALLOWED_KUBERNETES_VERSIONS,
     ALLOWED_TEST_TYPE_CHOICES,
+    PROVIDER_TEST_SPLITS,
+    TESTCONTAINERS_IMAGES_BY_PROVIDER,
     GroupOfTests,
     all_selective_core_test_types,
+    get_provider_split_test_types,
     providers_test_type,
 )
 from airflow_breeze.params.build_prod_params import BuildProdParams
 from airflow_breeze.params.shell_params import ShellParams
 from airflow_breeze.utils.ci_group import ci_group
 from airflow_breeze.utils.click_utils import BreezeGroup
-from airflow_breeze.utils.console import Output, get_console
+from airflow_breeze.utils.console import Output, console_print, get_console
 from airflow_breeze.utils.custom_param_types import BetterChoice, NotVerifiedBetterChoice
 from airflow_breeze.utils.docker_command_utils import (
     fix_ownership_using_docker,
     notify_on_unhealthy_backend_container,
     perform_environment_checks,
+    pull_images_with_retries,
     remove_docker_networks,
 )
+from airflow_breeze.utils.environment_check import is_ci_environment
 from airflow_breeze.utils.parallel import (
     GenericRegexpProgressMatcher,
     SummarizeAfter,
     check_async_run_results,
     run_with_pool,
 )
-from airflow_breeze.utils.path_utils import AIRFLOW_CTL_ROOT_PATH, FILES_PATH, cleanup_python_generated_files
+from airflow_breeze.utils.path_utils import (
+    AIRFLOW_CTL_ROOT_PATH,
+    AIRFLOW_ROOT_PATH,
+    FILES_PATH,
+    cleanup_python_generated_files,
+    get_default_project_name,
+)
 from airflow_breeze.utils.run_tests import (
+    TASK_SDK_INTEGRATION_TESTS_ROOT_PATH,
+    are_all_test_paths_excluded,
     file_name_from_test_type,
     generate_args_for_pytest,
+    get_selected_test_paths,
+    is_path_under_any,
+    is_provider_selected_in_test_types,
     run_docker_compose_tests,
 )
 from airflow_breeze.utils.run_utils import RunCommandResult, run_command
@@ -110,15 +142,27 @@ GRACE_CONTAINER_STOP_TIMEOUT = 10  # Timeout in seconds to wait for containers t
 LOW_MEMORY_CONDITION = 8 * 1024 * 1024 * 1024  # 8 GB
 DEFAULT_TOTAL_TEST_TIMEOUT = 60 * 60  # 60 minutes
 
-logs_already_dumped = False
+option_skip_docker_compose_deletion = click.option(
+    "--skip-docker-compose-deletion",
+    help="Skip deletion of docker-compose instance after the test",
+    envvar="SKIP_DOCKER_COMPOSE_DELETION",
+    is_flag=True,
+)
+option_skip_mounting_local_volumes = click.option(
+    "--skip-mounting-local-volumes",
+    is_flag=True,
+    default=False,
+    help="Skip mounting local volumes - useful when we do not want to iterate with modified local files. "
+    "For example, when the PROD image is built from packages rather than from local sources.",
+)
 
 
 @click.group(cls=BreezeGroup, name="testing", help="Tools that developers can use to run tests")
-def group_for_testing():
+def testing_group():
     pass
 
 
-@group_for_testing.command(
+@testing_group.command(
     name="docker-compose-tests",
     context_settings=dict(
         ignore_unknown_options=True,
@@ -127,12 +171,7 @@ def group_for_testing():
 )
 @option_python
 @option_image_name
-@click.option(
-    "--skip-docker-compose-deletion",
-    help="Skip deletion of docker-compose instance after the test",
-    envvar="SKIP_DOCKER_COMPOSE_DELETION",
-    is_flag=True,
-)
+@option_skip_docker_compose_deletion
 @option_github_repository
 @option_include_success_outputs
 @option_verbose
@@ -151,11 +190,13 @@ def docker_compose_tests(
     if image_name is None:
         build_params = BuildProdParams(python=python, github_repository=github_repository)
         image_name = build_params.airflow_image_name
-    get_console().print(f"[info]Running docker-compose with PROD image: {image_name}[/]")
+    console_print(f"[info]Running docker-compose with PROD image: {image_name}[/]")
     return_code, info = run_docker_compose_tests(
         image_name=image_name,
+        python_version=python,
         include_success_outputs=include_success_outputs,
         extra_pytest_args=extra_pytest_args,
+        skip_mounting_local_volumes=False,
         skip_docker_compose_deletion=skip_docker_compose_deletion,
     )
     sys.exit(return_code)
@@ -165,6 +206,8 @@ TEST_PROGRESS_REGEXP = (
     r"airflow-core/tests/.*|providers/.*/tests/.*|task-sdk/tests/.*|airflow-ctl/tests/.*|.*=====.*"
 )
 PERCENT_TEST_PROGRESS_REGEXP = r"^tests/.*\[[ \d%]*\].*|^\..*\[[ \d%]*\].*"
+# pytest.ExitCode.NO_TESTS_COLLECTED - spelled out so that breeze does not have to import pytest
+PYTEST_NO_TESTS_COLLECTED_EXIT_CODE = 5
 
 
 def _run_test(
@@ -181,6 +224,15 @@ def _run_test(
             "[error]Only 'Providers' test type can specify actual tests with \\[\\][/]"
         )
         sys.exit(1)
+    if are_all_test_paths_excluded(
+        test_group=shell_params.test_group,
+        test_type=shell_params.test_type,
+        python_version=python_version,
+        skip_db_tests=shell_params.skip_db_tests,
+        parallel_test_types_list=shell_params.parallel_test_types_list,
+        integration=shell_params.integration,
+    ):
+        return 0, f"Skipped test, no tests needed: {shell_params.test_type}"
     compose_project_name, project_name = _get_project_names(shell_params)
     env = shell_params.env_variables_for_docker_commands
     down_cmd = [
@@ -222,16 +274,30 @@ def _run_test(
         integration=shell_params.integration,
     )
     pytest_args.extend(extra_pytest_args)
-    # Skip "FOLDER" in case "--ignore=FOLDER" is passed as an argument
-    # Which might be the case if we are ignoring some providers during compatibility checks
-    pytest_args_before_skip = pytest_args
-    pytest_args = [arg for arg in pytest_args if f"--ignore={arg}" not in pytest_args]
-    # Double check: If no test is leftover we can skip running the test
-    if pytest_args_before_skip != pytest_args and pytest_args[0].startswith("--"):
+    # Drop the test paths the test type selects under an "--ignore=FOLDER" argument, which is the case when
+    # some providers are skipped during compatibility checks: pytest runs an explicitly selected path even
+    # when it or an ancestor is ignored. Paths the user passes explicitly go to pytest as they are.
+    ignored_folders = [arg.removeprefix("--ignore=") for arg in pytest_args if arg.startswith("--ignore=")]
+    selected_paths = get_selected_test_paths(
+        test_group=shell_params.test_group,
+        test_type=shell_params.test_type,
+        skip_db_tests=shell_params.skip_db_tests,
+        parallel_test_types_list=shell_params.parallel_test_types_list,
+        integration=shell_params.integration,
+    )
+    ignored_selections = {path for path in selected_paths if is_path_under_any(path, ignored_folders)}
+    if selected_paths and ignored_selections == set(selected_paths):
         return 0, f"Skipped test, no tests needed: {shell_params.test_type}"
+    pytest_args = [arg for arg in pytest_args if arg not in ignored_selections]
     run_cmd.extend(pytest_args)
     try:
         remove_docker_networks(networks=[f"{compose_project_name}_default"])
+        if shell_params.test_group in (GroupOfTests.INTEGRATION_CORE, GroupOfTests.INTEGRATION_PROVIDERS):
+            pull_images_with_retries(
+                compose_project_name=compose_project_name,
+                env=env,
+                skip_images={shell_params.airflow_image_name},
+            )
         result = run_command(
             run_cmd,
             output=output,
@@ -239,12 +305,20 @@ def _run_test(
             output_outside_the_group=output_outside_the_group,
             env=env,
         )
+        if shell_params.run_db_tests_only and result.returncode == PYTEST_NO_TESTS_COLLECTED_EXIT_CODE:
+            # --run-db-tests-only deselects non-DB tests at collection time, so a test type without DB
+            # tests collects nothing. This must be decided here, per test type: the parallel run turns
+            # any non-zero code into exit code 1, which looks the same as a failing test.
+            get_console(output=output).print(
+                f"[info]No DB tests collected for {shell_params.test_type}. Nothing to run.[/]"
+            )
+            return 0, f"No DB tests collected: {shell_params.test_type}"
         if result.returncode != 0:
             notify_on_unhealthy_backend_container(
-                project_name=project_name, backend=shell_params.backend, output=output
+                project_name=compose_project_name, backend=shell_params.backend, output=output
             )
-        if os.environ.get("CI") == "true" and result.returncode != 0 and not logs_already_dumped:
-            get_console(output=output).print(f"[error]Test failed with {result.returncode}. Dumping logs[/]")
+        if os.environ.get("CI") == "true" and result.returncode != 0:
+            get_console(output=output).print(f"[error]Test failed with {result.returncode}.[/]")
             _dump_container_logs(output=output, shell_params=shell_params)
     finally:
         if not skip_docker_compose_down:
@@ -273,14 +347,15 @@ def _get_project_names(shell_params: ShellParams) -> tuple[str, str]:
     """Return compose project name and project name."""
     project_name = file_name_from_test_type(shell_params.test_type)
     if shell_params.test_type == ALL_TEST_TYPE:
-        compose_project_name = "airflow-test"
+        compose_project_name = f"{shell_params.project_name}-airflow-test"
     else:
-        compose_project_name = f"airflow-test-{project_name}"
+        compose_project_name = f"{shell_params.project_name}-airflow-test-{project_name}"
     return compose_project_name, project_name
 
 
+@cache  # Note: using functools.cache to avoid multiple dumps in the same run
 def _dump_container_logs(output: Output | None, shell_params: ShellParams):
-    global logs_already_dumped
+    console_print("[warning]Dumping container logs[/]")
     ps_result = run_command(
         ["docker", "ps", "--all", "--format", "{{.Names}}"],
         check=True,
@@ -306,7 +381,6 @@ def _dump_container_logs(output: Output | None, shell_params: ShellParams):
                 check=False,
                 stdout=outfile,
             )
-    logs_already_dumped = True
 
 
 def _run_tests_in_pool(
@@ -329,6 +403,11 @@ def _run_tests_in_pool(
     # tests are still running. We are only adding here test types that take more than 2 minutes to run
     # on a fast machine in parallel
     sorting_order = [
+        *(
+            test_type
+            for provider_id in PROVIDER_TEST_SPLITS
+            for test_type in get_provider_split_test_types(provider_id)
+        ),
         "Providers[standard]",
         "Providers[amazon]",
         "Providers[google]",
@@ -386,7 +465,7 @@ def _run_tests_in_pool(
 
 
 def pull_images_for_docker_compose(shell_params: ShellParams):
-    get_console().print("Pulling images once before parallel run\n")
+    console_print("Pulling images once before parallel run\n")
     env = shell_params.env_variables_for_docker_commands
     pull_cmd = [
         "docker",
@@ -394,6 +473,28 @@ def pull_images_for_docker_compose(shell_params: ShellParams):
         "pull",
     ]
     run_command(pull_cmd, output=None, check=False, env=env)
+    pull_testcontainers_images(shell_params)
+
+
+def pull_testcontainers_images(shell_params: ShellParams):
+    """Pre-pull images that specific provider tests start directly via testcontainers.
+
+    These bypass docker compose, so ``docker compose pull`` does not warm them. Only in CI, and only
+    when the owning provider's tests are actually in the run, pull the image on the shared host daemon
+    before the timed run -- keeping the (cold-cache, ARM-slow) pull out of the per-test setup timeout.
+    Locally this is a no-op: testcontainers pulls on demand as usual.
+    """
+    if not is_ci_environment() or shell_params.test_group != GroupOfTests.PROVIDERS:
+        return
+    test_types = shell_params.parallel_test_types_list or (
+        [shell_params.test_type] if shell_params.test_type else []
+    )
+    env = shell_params.env_variables_for_docker_commands
+    for provider_id, images in TESTCONTAINERS_IMAGES_BY_PROVIDER.items():
+        if not is_provider_selected_in_test_types(provider_id, test_types):
+            continue
+        for image in images:
+            run_command(["docker", "pull", image], output=None, check=False, env=env)
 
 
 def run_tests_in_parallel(
@@ -407,16 +508,16 @@ def run_tests_in_parallel(
     skip_docker_compose_down: bool,
     handler: TimeoutHandler,
 ) -> None:
-    get_console().print("\n[info]Summary of the tests to run\n")
-    get_console().print(f"[info]Running tests in parallel with parallelism={parallelism}")
-    get_console().print(f"[info]Extra pytest args: {extra_pytest_args}")
-    get_console().print(f"[info]Test timeout: {test_timeout}")
-    get_console().print(f"[info]Include success outputs: {include_success_outputs}")
-    get_console().print(f"[info]Debug resources: {debug_resources}")
-    get_console().print(f"[info]Skip cleanup: {skip_cleanup}")
-    get_console().print(f"[info]Skip docker-compose down: {skip_docker_compose_down}")
-    get_console().print("[info]Shell params:")
-    get_console().print(shell_params.__dict__)
+    console_print("\n[info]Summary of the tests to run\n")
+    console_print(f"[info]Running tests in parallel with parallelism={parallelism}")
+    console_print(f"[info]Extra pytest args: {extra_pytest_args}")
+    console_print(f"[info]Test timeout: {test_timeout}")
+    console_print(f"[info]Include success outputs: {include_success_outputs}")
+    console_print(f"[info]Debug resources: {debug_resources}")
+    console_print(f"[info]Skip cleanup: {skip_cleanup}")
+    console_print(f"[info]Skip docker-compose down: {skip_docker_compose_down}")
+    console_print("[info]Shell params:")
+    console_print(shell_params.__dict__)
     pull_images_for_docker_compose(shell_params)
     _run_tests_in_pool(
         tests_to_run=shell_params.parallel_test_types_list,
@@ -436,16 +537,16 @@ def _verify_parallelism_parameters(
     excluded_parallel_test_types: str, run_db_tests_only: bool, run_in_parallel: bool, use_xdist: bool
 ):
     if excluded_parallel_test_types and not (run_in_parallel or use_xdist):
-        get_console().print(
+        console_print(
             "\n[error]You can only specify --excluded-parallel-test-types when --run-in-parallel or "
             "--use-xdist are set[/]\n"
         )
         sys.exit(1)
     if use_xdist and run_in_parallel:
-        get_console().print("\n[error]You can only specify one of --use-xdist, --run-in-parallel[/]\n")
+        console_print("\n[error]You can only specify one of --use-xdist, --run-in-parallel[/]\n")
         sys.exit(1)
     if use_xdist and run_db_tests_only:
-        get_console().print("\n[error]You can only specify one of --use-xdist, --run-db-tests-only[/]\n")
+        console_print("\n[error]You can only specify one of --use-xdist, --run-db-tests-only[/]\n")
         sys.exit(1)
 
 
@@ -549,6 +650,16 @@ option_test_type_helm = click.option(
     show_default=True,
     type=BetterChoice(ALLOWED_TEST_TYPE_CHOICES[GroupOfTests.HELM]),
 )
+# Strip "v" prefix from ALLOWED_KUBERNETES_VERSIONS for helm tests (schemas use bare versions)
+_HELM_K8S_VERSIONS = [v.lstrip("v") for v in ALLOWED_KUBERNETES_VERSIONS]
+option_helm_kubernetes_version = click.option(
+    "--kubernetes-version",
+    help="Kubernetes version to validate helm templates against",
+    default=_HELM_K8S_VERSIONS[0],
+    envvar="HELM_TEST_KUBERNETES_VERSION",
+    show_default=True,
+    type=BetterChoice(_HELM_K8S_VERSIONS),
+)
 option_test_type_task_sdk_group = click.option(
     "--test-type",
     help="Type of test to run for task SDK",
@@ -588,15 +699,9 @@ option_total_test_timeout = click.option(
     type=int,
     envvar="TOTAL_TEST_TIMEOUT",
 )
-option_skip_docker_compose_deletion = click.option(
-    "--skip-docker-compose-deletion",
-    help="Skip deletion of docker-compose instance after the test",
-    envvar="SKIP_DOCKER_COMPOSE_DELETION",
-    is_flag=True,
-)
 
 
-@group_for_testing.command(
+@testing_group.command(
     name="core-tests",
     help="Run all (default) or specified core unit tests.",
     context_settings=dict(
@@ -606,6 +711,7 @@ option_skip_docker_compose_deletion = click.option(
 )
 @option_airflow_constraints_reference
 @option_backend
+@option_custom_db_url
 @option_collect_only
 @option_clean_airflow_installation
 @option_db_reset
@@ -629,6 +735,7 @@ option_skip_docker_compose_deletion = click.option(
 @option_parallel_core_test_types
 @option_parallelism
 @option_postgres_version
+@option_project_name
 @option_python
 @option_run_db_tests_only
 @option_run_in_parallel
@@ -658,7 +765,7 @@ def core_tests(**kwargs):
     )
 
 
-@group_for_testing.command(
+@testing_group.command(
     name="providers-tests",
     help="Run all (default) or specified Providers unit tests.",
     context_settings=dict(
@@ -668,6 +775,7 @@ def core_tests(**kwargs):
 )
 @option_airflow_constraints_reference
 @option_backend
+@option_custom_db_url
 @option_collect_only
 @option_clean_airflow_installation
 @option_db_reset
@@ -692,6 +800,7 @@ def core_tests(**kwargs):
 @option_parallel_providers_test_types
 @option_parallelism
 @option_postgres_version
+@option_project_name
 @option_providers_constraints_location
 @option_providers_skip_constraints
 @option_python
@@ -716,7 +825,7 @@ def providers_tests(**kwargs):
     _run_test_command(test_group=GroupOfTests.PROVIDERS, integration=(), **kwargs)
 
 
-@group_for_testing.command(
+@testing_group.command(
     name="task-sdk-tests",
     help="Run task-sdk tests - all task SDK tests are non-DB bound tests.",
     context_settings=dict(
@@ -777,8 +886,87 @@ def task_sdk_tests(**kwargs):
     )
 
 
-@group_for_testing.command(
+@testing_group.command(
     name="task-sdk-integration-tests",
+    context_settings=dict(
+        ignore_unknown_options=True,
+        allow_extra_args=True,
+    ),
+)
+@option_python
+@option_image_name
+@option_skip_docker_compose_deletion
+@option_skip_mounting_local_volumes
+@click.option(
+    "--task-sdk-version",
+    help="Version of Task SDK to test",
+    envvar="TASK_SDK_VERSION",
+)
+@click.option(
+    "--down",
+    help="Shuts down the docker-compose setup without running any tests. "
+    "Useful to make sure to free resources.",
+    is_flag=True,
+)
+@option_github_repository
+@option_include_success_outputs
+@option_verbose
+@option_dry_run
+@click.argument("extra_pytest_args", nargs=-1, type=click.Path(path_type=str))
+def task_sdk_integration_tests(
+    python: str,
+    image_name: str,
+    task_sdk_version: str,
+    down: bool,
+    skip_docker_compose_deletion: bool,
+    skip_mounting_local_volumes: bool,
+    github_repository: str,
+    include_success_outputs: bool,
+    extra_pytest_args: tuple,
+):
+    """Run task SDK integration tests."""
+    perform_environment_checks()
+    if image_name is None:
+        build_params = BuildProdParams(python=python, github_repository=github_repository)
+        image_name = build_params.airflow_image_name
+
+    import os
+
+    if down:
+        env = {
+            **os.environ,
+            "DOCKER_IMAGE": image_name,
+        }
+        down_cmd = [
+            "docker",
+            "compose",
+            "down",
+            "--remove-orphans",
+            "--volumes",
+        ]
+        console_print("[info]Running docker-compose down[/]")
+        run_command(down_cmd, output=None, check=False, env=env, cwd=TASK_SDK_INTEGRATION_TESTS_ROOT_PATH)
+        sys.exit(0)
+    # Export the TASK_SDK_VERSION environment variable for the test ONLY if it is set
+    if task_sdk_version:
+        os.environ["TASK_SDK_VERSION"] = task_sdk_version
+
+    console_print(f"[info]Running task SDK integration tests with PROD image: {image_name}[/]")
+    console_print(f"[info]Using Task SDK version: {task_sdk_version}[/]")
+    return_code, info = run_docker_compose_tests(
+        image_name=image_name,
+        python_version=python,
+        include_success_outputs=include_success_outputs,
+        extra_pytest_args=extra_pytest_args,
+        skip_docker_compose_deletion=skip_docker_compose_deletion,
+        skip_mounting_local_volumes=skip_mounting_local_volumes,
+        test_type="task-sdk-integration",
+    )
+    sys.exit(return_code)
+
+
+@testing_group.command(
+    name="airflow-ctl-integration-tests",
     context_settings=dict(
         ignore_unknown_options=True,
         allow_extra_args=True,
@@ -792,48 +980,52 @@ def task_sdk_tests(**kwargs):
 @option_verbose
 @option_dry_run
 @click.option(
-    "--task-sdk-version",
-    help="Version of Task SDK to test",
-    default="1.1.0",
+    "--airflow-ctl-version",
+    help="Version of airflowctl to test",
+    default=None,
     show_default=True,
-    envvar="TASK_SDK_VERSION",
+    envvar="AIRFLOW_CTL_VERSION",
 )
 @click.argument("extra_pytest_args", nargs=-1, type=click.Path(path_type=str))
-def task_sdk_integration_tests(
+def airflowctl_integration_tests(
     python: str,
-    image_name: str,
+    image_name: str | None,
     skip_docker_compose_deletion: bool,
     github_repository: str,
     include_success_outputs: bool,
-    task_sdk_version: str,
+    airflow_ctl_version: str | None,
     extra_pytest_args: tuple,
 ):
-    """Run task SDK integration tests."""
+    """Run airflowctl integration tests."""
+    # Export the AIRFLOW_CTL_VERSION environment variable for the test
+    import os
+
     perform_environment_checks()
+    if airflow_ctl_version:
+        os.environ["AIRFLOW_CTL_VERSION"] = airflow_ctl_version
+    image_name = image_name or os.environ.get("DOCKER_IMAGE")
+
     if image_name is None:
         build_params = BuildProdParams(python=python, github_repository=github_repository)
         image_name = build_params.airflow_image_name
 
-    # Export the TASK_SDK_VERSION environment variable for the test
-    import os
-
-    os.environ["TASK_SDK_VERSION"] = task_sdk_version
-
-    get_console().print(f"[info]Running task SDK integration tests with PROD image: {image_name}[/]")
-    get_console().print(f"[info]Using Task SDK version: {task_sdk_version}[/]")
+    console_print(f"[info]Running airflowctl integration tests with PROD image: {image_name}[/]")
+    console_print(f"[info]Using airflowctl version: {airflow_ctl_version}[/]")
     return_code, info = run_docker_compose_tests(
         image_name=image_name,
+        python_version=python,
         include_success_outputs=include_success_outputs,
         extra_pytest_args=extra_pytest_args,
         skip_docker_compose_deletion=skip_docker_compose_deletion,
-        test_type="task-sdk-integration",
+        skip_mounting_local_volumes=False,
+        test_type="airflow-ctl-integration",
     )
     sys.exit(return_code)
 
 
-@group_for_testing.command(
+@testing_group.command(
     name="airflow-ctl-tests",
-    help="Run airflow-ctl tests - all Airflow CTL tests are non-DB bound tests.",
+    help="Run airflow-ctl tests - all airflowctl tests are non-DB bound tests.",
     context_settings=dict(
         ignore_unknown_options=False,
         allow_extra_args=False,
@@ -858,14 +1050,14 @@ def airflow_ctl_tests(python: str, parallelism: int, extra_pytest_args: tuple):
     ]
     result = run_command(test_command, cwd=AIRFLOW_CTL_ROOT_PATH, check=False)
     if result.returncode != 0:
-        get_console().print(
-            f"[error]Airflow CTL tests failed with return code {result.returncode}.[/]\n"
+        console_print(
+            f"[error]airflowctl tests failed with return code {result.returncode}.[/]\n"
             f"Command: {' '.join(test_command)}\n"
         )
         sys.exit(result.returncode)
 
 
-@group_for_testing.command(
+@testing_group.command(
     name="core-integration-tests",
     help="Run the specified integration tests.",
     context_settings=dict(
@@ -874,6 +1066,7 @@ def airflow_ctl_tests(python: str, parallelism: int, extra_pytest_args: tuple):
     ),
 )
 @option_backend
+@option_custom_db_url
 @option_collect_only
 @option_db_reset
 @option_dry_run
@@ -895,6 +1088,7 @@ def airflow_ctl_tests(python: str, parallelism: int, extra_pytest_args: tuple):
 def core_integration_tests(
     backend: str,
     collect_only: bool,
+    custom_db_url: str | None,
     db_reset: bool,
     enable_coverage: bool,
     extra_pytest_args: tuple,
@@ -915,6 +1109,7 @@ def core_integration_tests(
         test_group=GroupOfTests.INTEGRATION_CORE,
         backend=backend,
         collect_only=collect_only,
+        custom_db_url=custom_db_url or "",
         enable_coverage=enable_coverage,
         forward_credentials=forward_credentials,
         forward_ports=False,
@@ -946,7 +1141,7 @@ def core_integration_tests(
     sys.exit(returncode)
 
 
-@group_for_testing.command(
+@testing_group.command(
     name="providers-integration-tests",
     help="Run the specified integration tests.",
     context_settings=dict(
@@ -955,6 +1150,7 @@ def core_integration_tests(
     ),
 )
 @option_backend
+@option_custom_db_url
 @option_collect_only
 @option_db_reset
 @option_dry_run
@@ -976,6 +1172,7 @@ def core_integration_tests(
 def integration_providers_tests(
     backend: str,
     collect_only: bool,
+    custom_db_url: str | None,
     db_reset: bool,
     enable_coverage: bool,
     extra_pytest_args: tuple,
@@ -996,6 +1193,7 @@ def integration_providers_tests(
         test_group=GroupOfTests.INTEGRATION_PROVIDERS,
         backend=backend,
         collect_only=collect_only,
+        custom_db_url=custom_db_url or "",
         enable_coverage=enable_coverage,
         forward_credentials=forward_credentials,
         forward_ports=False,
@@ -1027,7 +1225,7 @@ def integration_providers_tests(
     sys.exit(returncode)
 
 
-@group_for_testing.command(
+@testing_group.command(
     name="system-tests",
     help="Run the specified system tests.",
     context_settings=dict(
@@ -1036,6 +1234,7 @@ def integration_providers_tests(
     ),
 )
 @option_backend
+@option_custom_db_url
 @option_collect_only
 @option_db_reset
 @option_dry_run
@@ -1064,6 +1263,7 @@ def integration_providers_tests(
 def system_tests(
     backend: str,
     collect_only: bool,
+    custom_db_url: str | None,
     db_reset: bool,
     enable_coverage: bool,
     extra_pytest_args: tuple,
@@ -1091,6 +1291,7 @@ def system_tests(
         test_group=GroupOfTests.SYSTEM,
         backend=backend,
         collect_only=collect_only,
+        custom_db_url=custom_db_url or "",
         enable_coverage=enable_coverage,
         forward_credentials=forward_credentials,
         forward_ports=True,
@@ -1130,7 +1331,7 @@ def system_tests(
     sys.exit(returncode)
 
 
-@group_for_testing.command(
+@testing_group.command(
     name="helm-tests",
     help="Run Helm chart tests.",
     context_settings=dict(
@@ -1143,6 +1344,7 @@ def system_tests(
 @option_test_timeout
 @option_parallelism
 @option_test_type_helm
+@option_helm_kubernetes_version
 @option_use_xdist
 @option_verbose
 @option_dry_run
@@ -1153,6 +1355,7 @@ def helm_tests(
     github_repository: str,
     test_timeout: int,
     test_type: str,
+    kubernetes_version: str,
     parallelism: int,
     use_xdist: bool,
 ):
@@ -1163,6 +1366,7 @@ def helm_tests(
         test_type=test_type,
     )
     env = shell_params.env_variables_for_docker_commands
+    env["HELM_TEST_KUBERNETES_VERSION"] = kubernetes_version
     perform_environment_checks()
     fix_ownership_using_docker()
     cleanup_python_generated_files()
@@ -1188,7 +1392,7 @@ def helm_tests(
     sys.exit(result.returncode)
 
 
-@group_for_testing.command(
+@testing_group.command(
     name="python-api-client-tests",
     help="Run python api client tests.",
     context_settings=dict(
@@ -1197,6 +1401,7 @@ def helm_tests(
     ),
 )
 @option_backend
+@option_custom_db_url
 @option_collect_only
 @option_db_reset
 @option_no_db_cleanup
@@ -1216,6 +1421,7 @@ def helm_tests(
 def python_api_client_tests(
     backend: str,
     collect_only: bool,
+    custom_db_url: str | None,
     db_reset: bool,
     no_db_cleanup: bool,
     enable_coverage: bool,
@@ -1234,6 +1440,7 @@ def python_api_client_tests(
         test_group=GroupOfTests.PYTHON_API_CLIENT,
         backend=backend,
         collect_only=collect_only,
+        custom_db_url=custom_db_url or "",
         enable_coverage=enable_coverage,
         forward_credentials=forward_credentials,
         forward_ports=False,
@@ -1251,7 +1458,7 @@ def python_api_client_tests(
         install_airflow_python_client=True,
         start_api_server_with_examples=True,
     )
-    rebuild_or_pull_ci_image_if_needed(command_params=shell_params)
+    build_ci_image_if_needed(command_params=shell_params)
     fix_ownership_using_docker()
     cleanup_python_generated_files()
     perform_environment_checks()
@@ -1265,6 +1472,341 @@ def python_api_client_tests(
         skip_docker_compose_down=skip_docker_compose_down,
     )
     sys.exit(returncode)
+
+
+# Providers reinstalled from main onto the released Airflow base for the OpenLineage compat image:
+# OpenLineage plus the providers its system-test DAGs import.
+OPENLINEAGE_E2E_COMPAT_PROVIDERS = ["openlineage", "standard", "common.compat", "common.sql", "common.io"]
+
+
+def _build_openlineage_e2e_compat_image(airflow_version: str, python: str) -> str:
+    """Build a lightweight image: released ``apache/airflow:<version>`` + current OL providers from main.
+
+    Replicates the provider-compatibility approach (current provider code on an older Airflow version)
+    without a full PROD image build — the released image is pulled and the providers are reinstalled
+    from wheels built from main.
+    """
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    console_print(f"[info]Building provider wheels from main: {OPENLINEAGE_E2E_COMPAT_PROVIDERS}[/]")
+    run_command(
+        [
+            "breeze",
+            "release-management",
+            "prepare-provider-distributions",
+            *OPENLINEAGE_E2E_COMPAT_PROVIDERS,
+            "--distribution-format",
+            "wheel",
+            "--skip-tag-check",
+            "--include-not-ready-providers",
+            "--clean-dist",
+        ],
+        check=True,
+        cwd=AIRFLOW_ROOT_PATH,
+    )
+    build_context = Path(tempfile.mkdtemp(prefix="ol-e2e-compat-"))
+    provider_dist = build_context / "provider_dist"
+    provider_dist.mkdir()
+    for wheel in (AIRFLOW_ROOT_PATH / "dist").glob("*.whl"):  # --clean-dist above leaves only our wheels
+        shutil.copy2(wheel, provider_dist / wheel.name)
+    shutil.copy2(
+        AIRFLOW_ROOT_PATH / "airflow-e2e-tests" / "docker" / "openlineage-compat.Dockerfile",
+        build_context / "Dockerfile",
+    )
+
+    base_image = f"apache/airflow:{airflow_version}-python{python}"
+    image_name = f"openlineage-e2e/airflow:{airflow_version}-python{python}"
+    console_print(f"[info]Building {image_name} from {base_image}[/]")
+    run_command(
+        [
+            "docker",
+            "build",
+            "--build-arg",
+            f"AIRFLOW_BASE_IMAGE={base_image}",
+            "-t",
+            image_name,
+            build_context.as_posix(),
+        ],
+        check=True,
+    )
+    return image_name
+
+
+option_e2e_test_mode = click.option(
+    "--e2e-test-mode",
+    help="Specify the mode to use for E2E tests.",
+    default="basic",
+    show_default=True,
+    envvar="E2E_TEST_MODE",
+    type=click.Choice(
+        [
+            "basic",
+            "remote_log",
+            "remote_log_elasticsearch",
+            "remote_log_opensearch",
+            "xcom_object_storage",
+            "event_driven",
+            "java_sdk",
+            "go_sdk",
+            "openlineage",
+            "ts_sdk",
+            "yaml_dag",
+            "lang_sdk_xcom_object_storage",
+        ],
+        case_sensitive=False,
+    ),
+)
+
+
+@testing_group.command(
+    name="airflow-e2e-tests",
+    context_settings=dict(
+        ignore_unknown_options=True,
+        allow_extra_args=True,
+    ),
+)
+@option_python
+@option_image_name
+@option_skip_docker_compose_deletion
+@option_github_repository
+@option_include_success_outputs
+@option_verbose
+@option_dry_run
+@option_e2e_test_mode
+@click.option(
+    "--airflow-version",
+    help="Run the openlineage mode against a released Airflow version (e.g. 3.1.8) with current "
+    "providers from main, instead of the default PROD image. Builds a lightweight image from "
+    "apache/airflow:<version>. Only used by the openlineage compat matrix.",
+    default=None,
+)
+@click.argument("extra_pytest_args", nargs=-1, type=click.Path(path_type=str))
+def airflow_e2e_tests(
+    python: str,
+    image_name: str | None,
+    skip_docker_compose_deletion: bool,
+    github_repository: str,
+    include_success_outputs: bool,
+    e2e_test_mode: str,
+    airflow_version: str | None,
+    extra_pytest_args: tuple,
+):
+    """Run Airflow E2E tests."""
+
+    perform_environment_checks()
+    image_name = image_name or os.environ.get("DOCKER_IMAGE")
+    if image_name and image_name.strip() == "":
+        image_name = None
+    if airflow_version:
+        # prepare_dags.py reads this to drop DAGs that need a newer Airflow than the target.
+        os.environ["E2E_TARGET_AIRFLOW_VERSION"] = airflow_version
+        if not image_name:
+            image_name = _build_openlineage_e2e_compat_image(airflow_version, python)
+    elif not image_name:
+        build_params = BuildProdParams(python=python, github_repository=github_repository)
+        image_name = build_params.airflow_image_name
+
+    console_print(f"[info]Running Airflow E2E tests with image: {image_name}[/]")
+    # If the image is used from docker hub, test container will pull that part of test. A locally
+    # built compat image (--airflow-version) is present on the host, so skip the check for it too.
+    skip_image_check = bool(image_name and image_name.startswith("apache/airflow")) or bool(airflow_version)
+    return_code, info = run_docker_compose_tests(
+        image_name=image_name,
+        python_version=python,
+        include_success_outputs=include_success_outputs,
+        extra_pytest_args=extra_pytest_args,
+        skip_docker_compose_deletion=skip_docker_compose_deletion,
+        skip_mounting_local_volumes=False,
+        test_type="airflow-e2e-tests",
+        skip_image_check=skip_image_check,
+        test_mode=e2e_test_mode,
+    )
+    sys.exit(return_code)
+
+
+@testing_group.command(
+    name="ui-e2e-tests",
+    help="Run UI End-to-End tests using Playwright.",
+    context_settings=dict(
+        ignore_unknown_options=True,
+        allow_extra_args=True,
+    ),
+)
+@option_python
+@option_image_name
+@option_github_repository
+@option_airflow_ui_base_url
+@option_browser
+@option_debug_e2e
+@option_dry_run
+@option_e2e_reporter
+@option_e2e_timeout
+@option_e2e_workers
+@option_force_reinstall_deps
+@option_headed
+@option_test_admin_password
+@option_test_admin_username
+@option_test_pattern
+@option_ui_mode
+@option_verbose
+@click.argument("extra_playwright_args", nargs=-1, type=click.Path(path_type=str))
+def ui_e2e_tests(
+    python: str,
+    image_name: str | None,
+    github_repository: str,
+    airflow_ui_base_url: str,
+    browser: str,
+    debug_e2e: bool,
+    reporter: str,
+    timeout: int,
+    workers: int,
+    force_reinstall_deps: bool,
+    headed: bool,
+    test_admin_password: str,
+    test_admin_username: str,
+    test_pattern: str,
+    ui_mode: bool,
+    extra_playwright_args: tuple,
+):
+    """Run UI end-to-end tests using Playwright."""
+    import shutil
+    import sys
+    import tempfile
+    from pathlib import Path
+
+    from airflow_breeze.params.build_prod_params import BuildProdParams
+    from airflow_breeze.utils.console import console_print
+    from airflow_breeze.utils.run_utils import check_pnpm_installed, run_command
+    from airflow_breeze.utils.shared_options import get_dry_run, get_verbose
+
+    perform_environment_checks()
+    check_pnpm_installed()
+
+    airflow_root = Path(__file__).resolve().parents[5]
+    ui_dir = airflow_root / "airflow-core" / "src" / "airflow" / "ui"
+    docker_compose_source = (
+        airflow_root / "airflow-core" / "docs" / "howto" / "docker-compose" / "docker-compose.yaml"
+    )
+
+    if not ui_dir.exists():
+        console_print(f"[error]UI directory not found: {ui_dir}[/]")
+        sys.exit(1)
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="airflow-ui-e2e-"))
+    console_print(f"[info]Using temporary directory: {tmp_dir}[/]")
+
+    try:
+        from airflow_breeze.utils.docker_compose_utils import (
+            ensure_image_exists_and_build_if_needed,
+            setup_airflow_docker_compose_environment,
+            start_docker_compose_and_wait_for_health,
+            stop_docker_compose,
+        )
+
+        if image_name is None:
+            image_name = os.environ.get("DOCKER_IMAGE")
+        if image_name is None or image_name.strip() == "":
+            build_params = BuildProdParams(python=python, github_repository=github_repository)
+            image_name = build_params.airflow_image_name
+
+        console_print(f"[info]Running UI E2E tests with PROD image: {image_name}[/]")
+        ensure_image_exists_and_build_if_needed(image_name, python)
+
+        env_vars = {
+            "AIRFLOW_UID": str(os.getuid()),
+            "AIRFLOW__CORE__LOAD_EXAMPLES": "true",
+            "AIRFLOW__API__EXPOSE_CONFIG": "true",
+            "AIRFLOW_IMAGE_NAME": image_name,
+        }
+
+        tmp_dir, dot_env = setup_airflow_docker_compose_environment(
+            docker_compose_source=docker_compose_source,
+            tmp_dir=tmp_dir,
+            env_vars=env_vars,
+        )
+
+        result = start_docker_compose_and_wait_for_health(tmp_dir, airflow_base_url=airflow_ui_base_url)
+        if result != 0:
+            sys.exit(result)
+
+        console_print("[success]Airflow is ready! Login with default credentials: airflow/airflow[/]")
+
+        env_vars = {
+            "AIRFLOW_UI_BASE_URL": airflow_ui_base_url,
+            "TEST_USERNAME": test_admin_username,
+            "TEST_PASSWORD": test_admin_password,
+            "TEST_DAG_ID": "example_bash_operator",
+        }
+        if browser != "all":
+            env_vars["TEST_BROWSER"] = browser
+
+        if force_reinstall_deps:
+            clean_cmd = ["pnpm", "install", "--force"]
+            if not get_dry_run():
+                run_command(clean_cmd, cwd=ui_dir, env=env_vars, verbose_override=get_verbose())
+        else:
+            install_cmd = ["pnpm", "install"]
+            if not get_dry_run():
+                run_command(install_cmd, cwd=ui_dir, env=env_vars, verbose_override=get_verbose())
+
+        install_browsers_cmd = ["pnpm", "exec", "playwright", "install"]
+        if browser != "all":
+            install_browsers_cmd.append(browser)
+
+        if not get_dry_run():
+            run_command(install_browsers_cmd, cwd=ui_dir, env=env_vars, verbose_override=get_verbose())
+
+        console_print(f"[info]Using Airflow at: {airflow_ui_base_url}[/]")
+
+        playwright_cmd = ["pnpm", "exec", "playwright", "test"]
+
+        # Test pattern must come before --project flag
+        if test_pattern:
+            playwright_cmd.append(test_pattern)
+        if browser != "all":
+            playwright_cmd.extend(["--project", browser])
+        if headed:
+            playwright_cmd.append("--headed")
+        if debug_e2e:
+            playwright_cmd.append("--debug")
+        if ui_mode:
+            playwright_cmd.append("--ui")
+        if workers > 1:
+            playwright_cmd.extend(["--workers", str(workers)])
+        if timeout != 60000:
+            playwright_cmd.extend(["--timeout", str(timeout)])
+        if reporter != "html":
+            playwright_cmd.extend(["--reporter", reporter])
+        if extra_playwright_args:
+            playwright_cmd.extend(extra_playwright_args)
+
+        console_print(f"[info]Running: {' '.join(playwright_cmd)}[/]")
+
+        if get_dry_run():
+            return
+
+        result = run_command(
+            playwright_cmd, cwd=ui_dir, env=env_vars, verbose_override=get_verbose(), check=False
+        )
+
+        report_path = ui_dir / "playwright-report" / "index.html"
+        if report_path.exists():
+            console_print(f"[info]Report: file://{report_path}[/]")
+
+        if result.returncode != 0:
+            sys.exit(result.returncode)
+
+    except KeyboardInterrupt:
+        console_print("\n[warning]Interrupted by user.[/]")
+        sys.exit(1)
+    except Exception as e:
+        console_print(f"[error]{str(e)}[/]")
+        sys.exit(1)
+    finally:
+        stop_docker_compose(tmp_dir)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 class TimeoutHandler:
@@ -1306,41 +1848,34 @@ class TimeoutHandler:
         )
 
     def timeout_method(self, signum, frame):
-        get_console().print("[warning]Timeout reached.[/]")
+        console_print("[warning]Timeout reached.[/]")
         if self.pool:
-            get_console().print("[warning]Terminating the pool[/]")
+            console_print("[warning]Terminating the pool[/]")
             self.pool.close()
             self.pool.terminate()
             # No join here. The pool is joined already in the main function
-        get_console().print("[warning]Stopping all running containers[/]:")
+        console_print("[warning]Stopping all running containers[/]:")
         self._print_all_containers()
         if os.environ.get("CI") == "true":
-            get_console().print("[warning]Dumping container logs first[/]")
             _dump_container_logs(output=None, shell_params=self.shell_params)
         list_of_containers = self._get_running_containers().stdout.splitlines()
-        get_console().print("[warning]Attempting to send TERM signal to all remaining containers:")
-        get_console().print(list_of_containers)
+        console_print("[warning]Attempting to send TERM signal to all remaining containers:")
+        console_print(list_of_containers)
         self._send_signal_to_containers(list_of_containers, "SIGTERM")
-        get_console().print(f"[warning]Waiting {GRACE_CONTAINER_STOP_TIMEOUT} seconds for containers to stop")
+        console_print(f"[warning]Waiting {GRACE_CONTAINER_STOP_TIMEOUT} seconds for containers to stop")
         sleep(GRACE_CONTAINER_STOP_TIMEOUT)
         containers_left = self._get_running_containers().stdout.splitlines()
         if containers_left:
-            get_console().print("[warning]Some containers are still running. Killing them with SIGKILL:")
-            get_console().print(containers_left)
+            console_print("[warning]Some containers are still running. Killing them with SIGKILL:")
+            console_print(containers_left)
             self._send_signal_to_containers(list_of_containers, "SIGKILL")
-            get_console().print(
-                f"[warning]Waiting {GRACE_CONTAINER_STOP_TIMEOUT} seconds for containers to stop"
-            )
+            console_print(f"[warning]Waiting {GRACE_CONTAINER_STOP_TIMEOUT} seconds for containers to stop")
             sleep(GRACE_CONTAINER_STOP_TIMEOUT)
             containers_left = self._get_running_containers().stdout.splitlines()
             if containers_left:
-                get_console().print(
-                    "[error]Some containers are still running. Marking stuff as terminated anyway."
-                )
-                get_console().print(containers_left)
-        get_console().print(
-            "[warning]All containers stopped. Marking the whole run as terminated on timeout[/]"
-        )
+                console_print("[error]Some containers are still running. Marking stuff as terminated anyway.")
+                console_print(containers_left)
+        console_print("[warning]All containers stopped. Marking the whole run as terminated on timeout[/]")
         self.terminated_on_timeout_output_list[0] = True
 
 
@@ -1362,6 +1897,7 @@ def _run_test_command(
     allow_pre_releases: bool,
     backend: str,
     collect_only: bool,
+    custom_db_url: str | None = None,
     clean_airflow_installation: bool,
     db_reset: bool,
     debug_resources: bool,
@@ -1403,6 +1939,7 @@ def _run_test_command(
     use_xdist: bool,
     mysql_version: str = "",
     postgres_version: str = "",
+    project_name: str | None = None,
 ):
     _verify_parallelism_parameters(
         excluded_parallel_test_types, run_db_tests_only, run_in_parallel, use_xdist
@@ -1416,6 +1953,7 @@ def _run_test_command(
         allow_pre_releases=allow_pre_releases,
         backend=backend,
         collect_only=collect_only,
+        custom_db_url=custom_db_url or "",
         clean_airflow_installation=clean_airflow_installation,
         downgrade_sqlalchemy=downgrade_sqlalchemy,
         downgrade_pendulum=downgrade_pendulum,
@@ -1436,6 +1974,7 @@ def _run_test_command(
         parallel_test_types_list=test_list,
         parallelism=parallelism,
         postgres_version=postgres_version,
+        project_name=project_name or get_default_project_name(),
         providers_constraints_location=providers_constraints_location,
         providers_skip_constraints=providers_skip_constraints,
         python=python,
@@ -1451,7 +1990,7 @@ def _run_test_command(
         run_tests=True,
         db_reset=db_reset if not skip_db_tests else False,
     )
-    rebuild_or_pull_ci_image_if_needed(command_params=shell_params)
+    build_ci_image_if_needed(command_params=shell_params)
     fix_ownership_using_docker()
     cleanup_python_generated_files()
     perform_environment_checks()
@@ -1465,7 +2004,7 @@ def _run_test_command(
         extra_pytest_args = (*extra_pytest_args, *ignored_path_list)
     if run_in_parallel:
         if test_type != ALL_TEST_TYPE:
-            get_console().print(
+            console_print(
                 "[error]You should not specify --test-type when --run-in-parallel is set[/]. "
                 f"Your test type = {test_type}\n"
             )

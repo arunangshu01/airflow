@@ -15,14 +15,14 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-"""Delete DAGs APIs."""
+"""Delete Dags APIs."""
 
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
-from sqlalchemy import delete, select
+from sqlalchemy import Table, delete, or_, select
 
 from airflow import models
 from airflow.exceptions import AirflowException, DagNotFound
@@ -34,24 +34,25 @@ from airflow.utils.session import NEW_SESSION, provide_session
 from airflow.utils.state import TaskInstanceState
 
 if TYPE_CHECKING:
+    from sqlalchemy.engine import CursorResult, Result
     from sqlalchemy.orm import Session
 
 log = logging.getLogger(__name__)
 
 
 @provide_session
-def delete_dag(dag_id: str, keep_records_in_log: bool = True, session: Session = NEW_SESSION) -> int:
+def delete_dag(dag_id: str, keep_records_in_log: bool = True, *, session: Session = NEW_SESSION) -> int:
     """
-    Delete a DAG by a dag_id.
+    Delete a Dag by a dag_id.
 
-    :param dag_id: the dag_id of the DAG to delete
+    :param dag_id: the dag_id of the Dag to delete
     :param keep_records_in_log: whether keep records of the given dag_id
         in the Log table in the backend database (for reasons like auditing).
         The default value is True.
     :param session: session used
     :return count of deleted dags
     """
-    log.info("Deleting DAG: %s", dag_id)
+    log.info("Deleting Dag: %s", dag_id)
     running_tis = session.scalar(
         select(models.TaskInstance.state)
         .where(models.TaskInstance.dag_id == dag_id)
@@ -67,25 +68,28 @@ def delete_dag(dag_id: str, keep_records_in_log: bool = True, session: Session =
     # To ensure the TaskInstance and DagRun model is deleted before
     # each of the model DagVersion and BackFill respectively.
     models_for_deletion = [TaskInstance, DagRun] + [
-        model for model in get_sqla_model_classes() if model.__name__ not in ["TaskInstance", "DagRun"]
+        model
+        for model in get_sqla_model_classes()
+        if model.__name__ not in ["TaskInstance", "DagRun"] and isinstance(model.__table__, Table)
     ]
 
-    count = 0
+    count: int = 0
     for model in models_for_deletion:
         if hasattr(model, "dag_id") and (not keep_records_in_log or model.__name__ != "Log"):
-            count += session.execute(
-                delete(model).where(model.dag_id == dag_id).execution_options(synchronize_session="fetch")
-            ).rowcount
+            result: Result = session.execute(delete(model).where(model.dag_id == dag_id))
+            cursor_result = cast("CursorResult", result)
+            count += cursor_result.rowcount
 
-    # Delete entries in Import Errors table for a deleted DAG
+    # Delete entries in Import Errors table for a deleted Dag
     # This handles the case when the dag_id is changed in the file
     session.execute(
-        delete(ParseImportError)
-        .where(
-            ParseImportError.filename == dag.relative_fileloc,
+        delete(ParseImportError).where(
+            or_(
+                ParseImportError.source_reference == dag.relative_fileloc,
+                ParseImportError.filename == dag.relative_fileloc,
+            ),
             ParseImportError.bundle_name == dag.bundle_name,
         )
-        .execution_options(synchronize_session="fetch")
     )
 
     return count

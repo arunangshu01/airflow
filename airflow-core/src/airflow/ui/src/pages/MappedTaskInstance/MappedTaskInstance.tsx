@@ -18,20 +18,35 @@
  */
 import { ReactFlowProvider } from "@xyflow/react";
 import { useTranslation } from "react-i18next";
-import { MdOutlineTask } from "react-icons/md";
+import { MdDetails, MdOutlineTask } from "react-icons/md";
 import { useParams } from "react-router-dom";
 
+import { useDagRunServiceGetDagRun } from "openapi/queries";
+
 import { DetailsLayout } from "src/layouts/Details/DetailsLayout";
-import { useGridTiSummaries } from "src/queries/useGridTISummaries.ts";
-import { isStatePending, useAutoRefresh } from "src/utils";
+
+import { useGridTiSummariesStream } from "src/queries/useGridTISummaries.ts";
+import { formatNumber, useDocumentTitle } from "src/utils";
 
 import { Header } from "./Header";
 
 export const MappedTaskInstance = () => {
   const { dagId = "", runId = "", taskId = "" } = useParams();
-  const refetchInterval = useAutoRefresh({ dagId });
-  const { t: translate } = useTranslation("dag");
-  const { data: gridTISummaries } = useGridTiSummaries({ dagId, runId });
+  const { i18n, t: translate } = useTranslation("dag");
+
+  useDocumentTitle(taskId);
+
+  // Pass the run state so the summaries stream keeps auto-refreshing while the run is running;
+  // without it the Header and Details tab would freeze on the first fetch.
+  const { data: dagRun } = useDagRunServiceGetDagRun({ dagId, dagRunId: runId }, undefined, {
+    enabled: Boolean(runId),
+  });
+  const { summariesByRunId } = useGridTiSummariesStream({
+    dagId,
+    runIds: runId ? [runId] : [],
+    states: dagRun ? [dagRun.state] : undefined,
+  });
+  const gridTISummaries = summariesByRunId.get(runId);
 
   const taskInstance = gridTISummaries?.task_instances.find((ti) => ti.task_id === taskId);
   let taskCount: number = 0;
@@ -41,18 +56,18 @@ export const MappedTaskInstance = () => {
   });
 
   const tabs = [
-    { icon: <MdOutlineTask />, label: `${translate("tabs.taskInstances")} [${taskCount}]`, value: "" },
+    {
+      icon: <MdOutlineTask />,
+      label: `${translate("tabs.taskInstances")} [${formatNumber(taskCount, i18n.language)}]`,
+      value: "",
+    },
+    { icon: <MdDetails />, label: translate("tabs.details"), value: "details" },
   ];
 
   return (
     <ReactFlowProvider>
-      <DetailsLayout tabs={tabs}>
-        {taskInstance === undefined ? undefined : (
-          <Header
-            isRefreshing={Boolean(isStatePending(taskInstance.state) && Boolean(refetchInterval))}
-            taskInstance={taskInstance}
-          />
-        )}
+      <DetailsLayout outletContext={taskInstance} tabs={tabs}>
+        {taskInstance === undefined ? undefined : <Header taskInstance={taskInstance} />}
       </DetailsLayout>
     </ReactFlowProvider>
   );

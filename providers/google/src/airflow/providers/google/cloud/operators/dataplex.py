@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any
 
 from google.protobuf.json_format import MessageToDict
 
-from airflow.exceptions import AirflowException
+from airflow.providers.common.compat.sdk import AirflowException
 from airflow.providers.google.cloud.triggers.dataplex import (
     DataplexDataProfileJobTrigger,
     DataplexDataQualityJobTrigger,
@@ -34,7 +34,7 @@ from airflow.providers.google.cloud.triggers.dataplex import (
 if TYPE_CHECKING:
     from google.protobuf.field_mask_pb2 import FieldMask
 
-    from airflow.utils.context import Context
+    from airflow.providers.common.compat.sdk import Context
 
 from google.api_core.exceptions import AlreadyExists, GoogleAPICallError, NotFound
 from google.api_core.gapic_v1.method import DEFAULT, _MethodDefault
@@ -59,7 +59,7 @@ from google.cloud.dataplex_v1.types import (
 )
 from googleapiclient.errors import HttpError
 
-from airflow.configuration import conf
+from airflow.providers.common.compat.sdk import conf
 from airflow.providers.google.cloud.hooks.dataplex import AirflowDataQualityScanException, DataplexHook
 from airflow.providers.google.cloud.links.dataplex import (
     DataplexCatalogAspectTypeLink,
@@ -113,6 +113,7 @@ class DataplexCreateTaskOperator(GoogleCloudBaseOperator):
         "body",
         "validate_only",
         "impersonation_chain",
+        "gcp_conn_id",
     )
     template_fields_renderers = {"body": "json"}
     operator_extra_links = (DataplexTaskLink(),)
@@ -235,7 +236,7 @@ class DataplexDeleteTaskOperator(GoogleCloudBaseOperator):
         account from the list granting this role to the originating account (templated).
     """
 
-    template_fields = ("project_id", "dataplex_task_id", "impersonation_chain")
+    template_fields: Sequence[str] = ("project_id", "dataplex_task_id", "impersonation_chain", "gcp_conn_id")
 
     def __init__(
         self,
@@ -324,6 +325,7 @@ class DataplexListTasksOperator(GoogleCloudBaseOperator):
         "filter",
         "order_by",
         "impersonation_chain",
+        "gcp_conn_id",
     )
     operator_extra_links = (DataplexTasksLink(),)
 
@@ -417,7 +419,7 @@ class DataplexGetTaskOperator(GoogleCloudBaseOperator):
         account from the list granting this role to the originating account (templated).
     """
 
-    template_fields = ("project_id", "dataplex_task_id", "impersonation_chain")
+    template_fields: Sequence[str] = ("project_id", "dataplex_task_id", "impersonation_chain", "gcp_conn_id")
     operator_extra_links = (DataplexTaskLink(),)
 
     def __init__(
@@ -513,6 +515,7 @@ class DataplexCreateLakeOperator(GoogleCloudBaseOperator):
         "body",
         "validate_only",
         "impersonation_chain",
+        "gcp_conn_id",
     )
     template_fields_renderers = {"body": "json"}
     operator_extra_links = (DataplexLakeLink(),)
@@ -628,7 +631,7 @@ class DataplexDeleteLakeOperator(GoogleCloudBaseOperator):
         account from the list granting this role to the originating account (templated).
     """
 
-    template_fields = ("project_id", "lake_id", "impersonation_chain")
+    template_fields: Sequence[str] = ("project_id", "lake_id", "impersonation_chain", "gcp_conn_id")
     operator_extra_links = (DataplexLakeLink(),)
 
     def __init__(
@@ -714,7 +717,13 @@ class DataplexCreateOrUpdateDataQualityScanOperator(GoogleCloudBaseOperator):
     :return: Dataplex data scan id
     """
 
-    template_fields = ("project_id", "data_scan_id", "body", "impersonation_chain")
+    template_fields: Sequence[str] = (
+        "project_id",
+        "data_scan_id",
+        "body",
+        "impersonation_chain",
+        "gcp_conn_id",
+    )
     template_fields_renderers = {"body": "json"}
 
     def __init__(
@@ -818,7 +827,7 @@ class DataplexGetDataQualityScanOperator(GoogleCloudBaseOperator):
     :return: Dataplex data scan
     """
 
-    template_fields = ("project_id", "data_scan_id", "impersonation_chain")
+    template_fields: Sequence[str] = ("project_id", "data_scan_id", "impersonation_chain", "gcp_conn_id")
 
     def __init__(
         self,
@@ -891,7 +900,7 @@ class DataplexDeleteDataQualityScanOperator(GoogleCloudBaseOperator):
     :return: None
     """
 
-    template_fields = ("project_id", "data_scan_id", "impersonation_chain")
+    template_fields: Sequence[str] = ("project_id", "data_scan_id", "impersonation_chain", "gcp_conn_id")
 
     def __init__(
         self,
@@ -977,7 +986,7 @@ class DataplexRunDataQualityScanOperator(GoogleCloudBaseOperator):
     :return: Dataplex Data Quality scan job id.
     """
 
-    template_fields = ("project_id", "data_scan_id", "impersonation_chain")
+    template_fields: Sequence[str] = ("project_id", "data_scan_id", "impersonation_chain", "gcp_conn_id")
 
     def __init__(
         self,
@@ -1082,11 +1091,11 @@ class DataplexRunDataQualityScanOperator(GoogleCloudBaseOperator):
         """
         job_state = event["job_state"]
         job_id = event["job_id"]
-        if job_state == DataScanJob.State.FAILED:
+        if job_state == DataScanJob.State.FAILED.name:  # type: ignore
             raise AirflowException(f"Job failed:\n{job_id}")
-        if job_state == DataScanJob.State.CANCELLED:
+        if job_state == DataScanJob.State.CANCELLED.name:  # type: ignore
             raise AirflowException(f"Job was cancelled:\n{job_id}")
-        if job_state == DataScanJob.State.SUCCEEDED:
+        if job_state == DataScanJob.State.SUCCEEDED.name:  # type: ignore
             job = event["job"]
             if not job["data_quality_result"]["passed"]:
                 if self.fail_on_dq_failure:
@@ -1139,7 +1148,13 @@ class DataplexGetDataQualityScanResultOperator(GoogleCloudBaseOperator):
         is available.
     """
 
-    template_fields = ("project_id", "data_scan_id", "impersonation_chain", "job_id")
+    template_fields: Sequence[str] = (
+        "project_id",
+        "data_scan_id",
+        "impersonation_chain",
+        "job_id",
+        "gcp_conn_id",
+    )
 
     def __init__(
         self,
@@ -1260,11 +1275,11 @@ class DataplexGetDataQualityScanResultOperator(GoogleCloudBaseOperator):
         job_state = event["job_state"]
         job_id = event["job_id"]
         job = event["job"]
-        if job_state == DataScanJob.State.FAILED:
+        if job_state == DataScanJob.State.FAILED.name:  # type: ignore
             raise AirflowException(f"Job failed:\n{job_id}")
-        if job_state == DataScanJob.State.CANCELLED:
+        if job_state == DataScanJob.State.CANCELLED.name:  # type: ignore
             raise AirflowException(f"Job was cancelled:\n{job_id}")
-        if job_state == DataScanJob.State.SUCCEEDED:
+        if job_state == DataScanJob.State.SUCCEEDED.name:  # type: ignore
             if not job["data_quality_result"]["passed"]:
                 if self.fail_on_dq_failure:
                     raise AirflowDataQualityScanException(
@@ -1307,7 +1322,13 @@ class DataplexCreateOrUpdateDataProfileScanOperator(GoogleCloudBaseOperator):
     :return: Dataplex data profile id
     """
 
-    template_fields = ("project_id", "data_scan_id", "body", "impersonation_chain")
+    template_fields: Sequence[str] = (
+        "project_id",
+        "data_scan_id",
+        "body",
+        "impersonation_chain",
+        "gcp_conn_id",
+    )
     template_fields_renderers = {"body": "json"}
 
     def __init__(
@@ -1406,7 +1427,7 @@ class DataplexGetDataProfileScanOperator(GoogleCloudBaseOperator):
     :return: Dataplex data profile
     """
 
-    template_fields = ("project_id", "data_scan_id", "impersonation_chain")
+    template_fields: Sequence[str] = ("project_id", "data_scan_id", "impersonation_chain", "gcp_conn_id")
 
     def __init__(
         self,
@@ -1478,7 +1499,7 @@ class DataplexDeleteDataProfileScanOperator(GoogleCloudBaseOperator):
     :return: None
     """
 
-    template_fields = ("project_id", "data_scan_id", "impersonation_chain")
+    template_fields: Sequence[str] = ("project_id", "data_scan_id", "impersonation_chain", "gcp_conn_id")
 
     def __init__(
         self,
@@ -1561,7 +1582,7 @@ class DataplexRunDataProfileScanOperator(GoogleCloudBaseOperator):
     :return: Dataplex Data Profile scan job id.
     """
 
-    template_fields = ("project_id", "data_scan_id", "impersonation_chain")
+    template_fields: Sequence[str] = ("project_id", "data_scan_id", "impersonation_chain", "gcp_conn_id")
 
     def __init__(
         self,
@@ -1639,12 +1660,12 @@ class DataplexRunDataProfileScanOperator(GoogleCloudBaseOperator):
                 result_timeout=self.result_timeout,
             )
 
-            if job.state == DataScanJob.State.FAILED:
+            if job.state == DataScanJob.State.FAILED.name:  # type: ignore
                 raise AirflowException(f"Data Profile job failed: {job_id}")
-            if job.state == DataScanJob.State.SUCCEEDED:
+            if job.state == DataScanJob.State.SUCCEEDED.name:  # type: ignore
                 self.log.info("Data Profile job executed successfully.")
             else:
-                self.log.info("Data Profile job execution returned status: %s", job.status)
+                self.log.info("Data Profile job execution returned status: %s", job.state)
 
         return job_id
 
@@ -1657,11 +1678,11 @@ class DataplexRunDataProfileScanOperator(GoogleCloudBaseOperator):
         """
         job_state = event["job_state"]
         job_id = event["job_id"]
-        if job_state == DataScanJob.State.FAILED:
+        if job_state == DataScanJob.State.FAILED.name:  # type: ignore
             raise AirflowException(f"Job failed:\n{job_id}")
-        if job_state == DataScanJob.State.CANCELLED:
+        if job_state == DataScanJob.State.CANCELLED.name:  # type: ignore
             raise AirflowException(f"Job was cancelled:\n{job_id}")
-        if job_state == DataScanJob.State.SUCCEEDED:
+        if job_state == DataScanJob.State.SUCCEEDED.name:  # type: ignore
             self.log.info("Data Profile job executed successfully.")
         return job_id
 
@@ -1700,7 +1721,7 @@ class DataplexGetDataProfileScanResultOperator(GoogleCloudBaseOperator):
         is available.
     """
 
-    template_fields = ("project_id", "data_scan_id", "impersonation_chain")
+    template_fields: Sequence[str] = ("project_id", "data_scan_id", "impersonation_chain", "gcp_conn_id")
 
     def __init__(
         self,
@@ -1839,6 +1860,7 @@ class DataplexCreateZoneOperator(GoogleCloudBaseOperator):
         "body",
         "lake_id",
         "impersonation_chain",
+        "gcp_conn_id",
     )
     template_fields_renderers = {"body": "json"}
 
@@ -1930,6 +1952,7 @@ class DataplexDeleteZoneOperator(GoogleCloudBaseOperator):
         "lake_id",
         "zone_id",
         "impersonation_chain",
+        "gcp_conn_id",
     )
 
     def __init__(
@@ -2014,6 +2037,7 @@ class DataplexCreateAssetOperator(GoogleCloudBaseOperator):
         "asset_id",
         "body",
         "impersonation_chain",
+        "gcp_conn_id",
     )
     template_fields_renderers = {"body": "json"}
 
@@ -2108,6 +2132,7 @@ class DataplexDeleteAssetOperator(GoogleCloudBaseOperator):
         "zone_id",
         "asset_id",
         "impersonation_chain",
+        "gcp_conn_id",
     )
 
     def __init__(

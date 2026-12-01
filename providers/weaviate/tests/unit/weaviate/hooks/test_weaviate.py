@@ -100,6 +100,9 @@ class MockObject:
             return False
         return self.properties == other.properties and self.uuid == other.uuid
 
+    def __hash__(self):
+        return hash((self.properties, self.uuid))
+
 
 class TestWeaviateHook:
     """
@@ -181,7 +184,7 @@ class TestWeaviateHook:
         mock_auth_api_key.assert_called_once_with(api_key=self.api_key)
         mock_connect_to_custom.assert_called_once_with(
             http_host=self.host,
-            http_port=80,
+            http_port=8000,
             http_secure=False,
             grpc_host="localhost",
             grpc_port=50051,
@@ -198,7 +201,7 @@ class TestWeaviateHook:
         mock_auth_api_key.assert_called_once_with(api_key=self.api_key)
         mock_connect_to_custom.assert_called_once_with(
             http_host=self.host,
-            http_port=80,
+            http_port=8000,
             http_secure=False,
             grpc_host="localhost",
             grpc_port=50051,
@@ -216,7 +219,7 @@ class TestWeaviateHook:
         )
         mock_connect_to_custom.assert_called_once_with(
             http_host=self.host,
-            http_port=80,
+            http_port=8000,
             http_secure=False,
             grpc_host="localhost",
             grpc_port=50051,
@@ -236,7 +239,7 @@ class TestWeaviateHook:
         )
         mock_connect_to_custom.assert_called_once_with(
             http_host=self.host,
-            http_port=80,
+            http_port=8000,
             http_secure=False,
             grpc_host="localhost",
             grpc_port=50051,
@@ -252,7 +255,7 @@ class TestWeaviateHook:
         mock_auth_client_password.assert_called_once_with(username="login", password="password", scope=None)
         mock_connect_to_custom.assert_called_once_with(
             http_host=self.host,
-            http_port=80,
+            http_port=8000,
             http_secure=False,
             grpc_host="localhost",
             grpc_port=50051,
@@ -342,9 +345,13 @@ class TestWeaviateHook:
 
         weaviate_hook.create_object = mock_create_object
 
-        with pytest.raises(ValueError):
+        with pytest.raises(
+            ValueError, match="data_object and collection are required to create a new object"
+        ):
             weaviate_hook.get_or_create_object(data_object=None, collection_name="TestCollection")
-        with pytest.raises(ValueError):
+        with pytest.raises(
+            ValueError, match="data_object and collection are required to create a new object"
+        ):
             weaviate_hook.get_or_create_object(data_object={"name": "Test"}, collection_name=None)
 
     def test_get_all_objects(self, weaviate_hook):
@@ -475,7 +482,7 @@ def test_create_collection(weaviate_hook):
 
 
 @pytest.mark.parametrize(
-    argnames=["data", "expected_length"],
+    argnames=("data", "expected_length"),
     argvalues=[
         (
             [
@@ -569,7 +576,7 @@ def test_batch_create_links_retry(weaviate_hook):
 
 
 @pytest.mark.parametrize(
-    argnames=["data", "expected_length"],
+    argnames=("data", "expected_length"),
     argvalues=[
         ([{"name": "John"}, {"name": "Jane"}], 2),
         (pd.DataFrame.from_dict({"name": ["John", "Jane"]}), 2),
@@ -592,6 +599,24 @@ def test_batch_data(data, expected_length, weaviate_hook):
 
     mock_batch_context = mock_collection.batch.dynamic.return_value.__enter__.return_value
     assert mock_batch_context.add_object.call_count == expected_length
+
+
+def test_batch_data_uses_tenant_collection(weaviate_hook):
+    mock_collection = MagicMock()
+    mock_tenant_collection = MagicMock()
+    mock_collection.with_tenant.return_value = mock_tenant_collection
+    weaviate_hook.get_collection = MagicMock(return_value=mock_collection)
+
+    weaviate_hook.batch_data("TestCollection", [{"name": "John"}], tenant="tenant-a")
+
+    mock_collection.with_tenant.assert_called_once_with("tenant-a")
+    mock_collection.batch.dynamic.assert_not_called()
+    mock_tenant_collection.batch.dynamic.return_value.__enter__.return_value.add_object.assert_called_once_with(
+        properties={"name": "John"},
+        references=None,
+        uuid=None,
+        vector=None,
+    )
 
 
 def test_batch_data_retry(weaviate_hook):
@@ -812,6 +837,32 @@ def test__delete_objects(delete_object, weaviate_hook):
     assert delete_object.call_count == 5
 
 
+def test_delete_object_uses_tenant_collection(weaviate_hook):
+    mock_collection = MagicMock()
+    mock_tenant_collection = MagicMock()
+    mock_collection.with_tenant.return_value = mock_tenant_collection
+    weaviate_hook.get_collection = MagicMock(return_value=mock_collection)
+
+    weaviate_hook.delete_object(collection_name="test", uuid="1", tenant="tenant-a")
+
+    mock_collection.with_tenant.assert_called_once_with("tenant-a")
+    mock_tenant_collection.data.delete_by_id.assert_called_once_with(uuid="1")
+    mock_collection.data.delete_by_id.assert_not_called()
+
+
+def test__delete_objects_passes_tenant_to_delete_object(weaviate_hook):
+    weaviate_hook.delete_object = MagicMock()
+
+    weaviate_hook._delete_objects(uuids=["1", "2"], collection_name="test", tenant="tenant-a")
+
+    weaviate_hook.delete_object.assert_has_calls(
+        [
+            mock.call(uuid="1", collection_name="test", tenant="tenant-a"),
+            mock.call(uuid="2", collection_name="test", tenant="tenant-a"),
+        ]
+    )
+
+
 def test__prepare_document_to_uuid_map(weaviate_hook):
     input_data = [
         {"id": "1", "name": "ross", "age": "12", "gender": "m"},
@@ -851,6 +902,46 @@ def test___get_segregated_documents(_get_documents_to_uuid_map, _prepare_documen
     assert changed_documents == {"abc.doc"}
     assert unchanged_docs == {"xyz.doc"}
     assert new_documents == {"hjk.doc"}
+
+
+def test__get_documents_to_uuid_map_uses_tenant_collection(weaviate_hook):
+    mock_collection = MagicMock()
+    mock_tenant_collection = MagicMock()
+    mock_collection.with_tenant.return_value = mock_tenant_collection
+    mock_tenant_collection.query.fetch_objects.return_value.objects = []
+    weaviate_hook.get_collection = MagicMock(return_value=mock_collection)
+
+    weaviate_hook._get_documents_to_uuid_map(
+        data=pd.DataFrame.from_dict({"doc": ["abc.xml"]}),
+        document_column="doc",
+        uuid_column="id",
+        collection_name="test",
+        tenant="tenant-a",
+    )
+
+    mock_collection.with_tenant.assert_called_once_with("tenant-a")
+    mock_tenant_collection.query.fetch_objects.assert_called_once()
+    mock_collection.query.fetch_objects.assert_not_called()
+
+
+def test__delete_all_documents_objects_uses_tenant_collection(weaviate_hook):
+    mock_collection = MagicMock()
+    mock_tenant_collection = MagicMock()
+    mock_collection.with_tenant.return_value = mock_tenant_collection
+    mock_tenant_collection.data.delete_many.return_value.matches = 1
+    mock_tenant_collection.data.delete_many.return_value.failed = 0
+    weaviate_hook.get_collection = MagicMock(return_value=mock_collection)
+
+    weaviate_hook._delete_all_documents_objects(
+        document_keys=["abc.xml"],
+        document_column="doc",
+        collection_name="test",
+        tenant="tenant-a",
+    )
+
+    mock_collection.with_tenant.assert_called_once_with("tenant-a")
+    mock_tenant_collection.data.delete_many.assert_called_once()
+    mock_collection.data.delete_many.assert_not_called()
 
 
 @mock.patch("airflow.providers.weaviate.hooks.weaviate.WeaviateHook._get_segregated_documents")
@@ -915,6 +1006,7 @@ def test_skip_option_of_create_or_replace_document_objects(
     pd.testing.assert_frame_equal(
         batch_data.call_args_list[0].kwargs["data"], df[df["doc"].isin(new_documents)]
     )
+    assert batch_data.call_args_list[0].kwargs["tenant"] is None
 
 
 @mock.patch("airflow.providers.weaviate.hooks.weaviate.WeaviateHook._delete_all_documents_objects")
@@ -959,8 +1051,83 @@ def test_replace_option_of_create_or_replace_document_objects(
         collection_name="test",
         batch_delete_error=[],
         verbose=False,
+        tenant=None,
     )
     pd.testing.assert_frame_equal(
         batch_data.call_args_list[0].kwargs["data"],
         df[df["doc"].isin(changed_documents.union(new_documents))],
     )
+    assert batch_data.call_args_list[0].kwargs["tenant"] is None
+
+
+@mock.patch("airflow.providers.weaviate.hooks.weaviate.WeaviateHook._delete_all_documents_objects")
+@mock.patch("airflow.providers.weaviate.hooks.weaviate.WeaviateHook.batch_data")
+@mock.patch("airflow.providers.weaviate.hooks.weaviate.WeaviateHook._get_segregated_documents")
+@mock.patch("airflow.providers.weaviate.hooks.weaviate.WeaviateHook._generate_uuids")
+def test_create_or_replace_document_objects_passes_tenant_to_helpers(
+    _generate_uuids, _get_segregated_documents, batch_data, _delete_all_documents_objects, weaviate_hook
+):
+    df = pd.DataFrame.from_dict(
+        {
+            "id": ["1", "2", "3"],
+            "name": ["ross", "bob", "joy"],
+            "doc": ["abc.xml", "zyx.html", "zyx.html"],
+        }
+    )
+    documents_to_uuid_map, changed_documents, unchanged_documents, new_documents = (
+        {"abc.xml": {"uuid"}},
+        {"abc.xml"},
+        {},
+        {"zyx.html"},
+    )
+    _generate_uuids.return_value = (df, "id")
+    _get_segregated_documents.return_value = (
+        documents_to_uuid_map,
+        changed_documents,
+        unchanged_documents,
+        new_documents,
+    )
+
+    weaviate_hook.create_or_replace_document_objects(
+        data=df,
+        collection_name="test",
+        existing="replace",
+        document_column="doc",
+        tenant="tenant-a",
+    )
+
+    assert _get_segregated_documents.call_args_list[0].kwargs["tenant"] == "tenant-a"
+    assert _delete_all_documents_objects.call_args_list[0].kwargs["tenant"] == "tenant-a"
+    assert batch_data.call_args_list[0].kwargs["tenant"] == "tenant-a"
+
+
+@mock.patch("airflow.providers.weaviate.hooks.weaviate.weaviate.connect_to_custom")
+@pytest.mark.parametrize(
+    ("http_secure", "port", "expected"),
+    [
+        (False, None, 80),
+        (True, None, 443),
+        (False, 8000, 8000),
+        (True, 8000, 8000),
+    ],
+)
+def test_get_conn_http_port_logic(connect_to_custom, http_secure, port, expected):
+    from airflow.models import Connection
+
+    conn = Connection(
+        conn_id="weaviate_http_port_logic",
+        conn_type="weaviate",
+        host="localhost",
+        port=port,
+        extra={"http_secure": http_secure},
+    )
+
+    with mock.patch.object(WeaviateHook, "get_connection", return_value=conn):
+        hook = WeaviateHook(conn_id="weaviate_http_port_logic")
+        hook.get_conn()
+
+    # Assert: http_port honors provided port, otherwise 80/443 depending on http_secure
+    kwargs = connect_to_custom.call_args.kwargs
+    assert kwargs["http_host"] == "localhost"
+    assert kwargs["http_port"] == expected
+    assert kwargs["http_secure"] == http_secure

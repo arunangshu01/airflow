@@ -17,11 +17,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import logging
 import uuid
 import warnings
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from typing import NamedTuple
 from unittest import mock
 
@@ -29,22 +30,23 @@ import jinja2
 import pytest
 import structlog
 
-from airflow.sdk import task as task_decorator
+from airflow.sdk import DAG, Label, TaskGroup, task as task_decorator
+from airflow.sdk._shared.secrets_masker import _secrets_masker, mask_secret
 from airflow.sdk.bases.operator import (
+    BaseAsyncOperator,
     BaseOperator,
     BaseOperatorMeta,
     ExecutorSafeguard,
     chain,
     chain_linear,
     cross_downstream,
+    event_loop,
 )
-from airflow.sdk.definitions.dag import DAG
-from airflow.sdk.definitions.edges import Label
-from airflow.sdk.definitions.taskgroup import TaskGroup
+from airflow.sdk.definitions.param import ParamsDict
 from airflow.sdk.definitions.template import literal
-from airflow.task.priority_strategy import _DownstreamPriorityWeightStrategy, _UpstreamPriorityWeightStrategy
+from airflow.triggers.base import StartTriggerArgs
 
-DEFAULT_DATE = datetime(2016, 1, 1, tzinfo=timezone.utc)
+DEFAULT_DATE = datetime(2016, 1, 1, tzinfo=UTC)
 
 
 class ClassWithCustomAttributes:
@@ -62,6 +64,9 @@ class ClassWithCustomAttributes:
 
     def __eq__(self, other):
         return self.__dict__ == other.__dict__
+
+    def __hash__(self):
+        return hash(self.__dict__)
 
     def __ne__(self, other):
         return not self.__eq__(other)
@@ -107,9 +112,18 @@ class MockOperator(BaseOperator):
         super().__init__(**kwargs)
         self.arg1 = arg1
         self.arg2 = arg2
+        if self.start_from_trigger:
+            self.start_trigger_args = StartTriggerArgs(
+                trigger_cls="trigger_cls",
+                next_method="next_method",
+                trigger_kwargs={"arg1": arg1, "arg2": arg2},
+            )
 
 
 class TestBaseOperator:
+    def setup_method(self, method):
+        MockOperator.start_from_trigger = False
+
     # Since we have a custom metaclass, lets double check the behaviour of
     # passing args in the wrong way (args etc)
     def test_kwargs_only(self):
@@ -237,6 +251,23 @@ class TestBaseOperator:
                 illegal_argument_1234="hello?",
             )
 
+    @mock.patch("airflow.sdk.bases.operator.redact")
+    def test_illegal_args_with_secrets(self, mock_redact):
+        """
+        Tests that operators on illegal arguments with secrets are correctly masked.
+        """
+        secret = "secretP4ssw0rd!"
+        mock_redact.side_effect = ["***"]
+
+        msg = r"Invalid arguments were passed to BaseOperator"
+        with pytest.raises(TypeError, match=msg) as exc_info:
+            BaseOperator(
+                task_id="test_illegal_args",
+                secret_argument=secret,
+            )
+        assert "***" in str(exc_info.value)
+        assert secret not in str(exc_info.value)
+
     def test_invalid_type_for_default_arg(self):
         error_msg = "'max_active_tis_per_dag' for task 'test' expects <class 'int'>, got <class 'str'> with value 'not_an_int'"
         with pytest.raises(TypeError, match=error_msg):
@@ -249,29 +280,28 @@ class TestBaseOperator:
 
     def test_weight_rule_default(self):
         op = BaseOperator(task_id="test_task")
-        assert _DownstreamPriorityWeightStrategy() == op.weight_rule
+        assert op.weight_rule == "downstream"
 
     def test_weight_rule_override(self):
-        op = BaseOperator(task_id="test_task", weight_rule="upstream")
-        assert _UpstreamPriorityWeightStrategy() == op.weight_rule
+        whatever_value = object()
+        op = BaseOperator(task_id="test_task", weight_rule=whatever_value)
+        assert op.weight_rule is whatever_value
 
-    def test_dag_task_invalid_weight_rule(self):
-        # Test if we enter an invalid weight rule
-        with pytest.raises(ValueError):
-            BaseOperator(task_id="should_fail", weight_rule="no rule")
+    def test_db_safe_priority(self):
+        """Test the db_safe_priority function."""
+        from airflow.sdk.bases.operator import DB_SAFE_MAXIMUM, DB_SAFE_MINIMUM, db_safe_priority
 
-    def test_dag_task_not_registered_weight_strategy(self):
-        from airflow.task.priority_strategy import PriorityWeightStrategy
+        assert db_safe_priority(1) == 1
+        assert db_safe_priority(-1) == -1
+        assert db_safe_priority(9999999999) == DB_SAFE_MAXIMUM
+        assert db_safe_priority(-9999999999) == DB_SAFE_MINIMUM
 
-        class NotRegisteredPriorityWeightStrategy(PriorityWeightStrategy):
-            def get_weight(self, ti):
-                return 99
+    def test_db_safe_constants(self):
+        """Test the database safe constants."""
+        from airflow.sdk.bases.operator import DB_SAFE_MAXIMUM, DB_SAFE_MINIMUM
 
-        with pytest.raises(ValueError, match="Unknown priority strategy"):
-            BaseOperator(
-                task_id="empty_task",
-                weight_rule=NotRegisteredPriorityWeightStrategy(),
-            )
+        assert DB_SAFE_MINIMUM == -2147483648
+        assert DB_SAFE_MAXIMUM == 2147483647
 
     def test_warnings_are_properly_propagated(self):
         with pytest.warns(DeprecationWarning, match="deprecated") as warnings:
@@ -460,10 +490,12 @@ class TestBaseOperator:
         [label1, label2] = [Label(label=f"label{i}") for i in range(1, 3)]
         [op1, op2, op3, op4, op5] = [BaseOperator(task_id=f"t{i}", dag=dag) for i in range(1, 6)]
 
-        with pytest.raises(ValueError):
+        CHAIN_NOT_SUPPORTED = "Chain not supported for different length Iterable. Got {} and {}."
+
+        with pytest.raises(ValueError, match=CHAIN_NOT_SUPPORTED.format(2, 3)):
             chain([op1, op2], [op3, op4, op5])
 
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=CHAIN_NOT_SUPPORTED.format(3, 2)):
             chain([op1, op2, op3], [label1, label2])
 
         # Begin test for `XComArgs` with `EdgeModifiers`
@@ -473,16 +505,16 @@ class TestBaseOperator:
             for i in range(1, 6)
         ]
 
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=CHAIN_NOT_SUPPORTED.format(2, 3)):
             chain([xop1, xop2], [xop3, xop4, xop5])
 
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=CHAIN_NOT_SUPPORTED.format(3, 2)):
             chain([xop1, xop2, xop3], [label1, label2])
 
         # Begin test for `TaskGroups`
         [tg1, tg2, tg3, tg4, tg5] = [TaskGroup(group_id=f"tg{i}", dag=dag) for i in range(1, 6)]
 
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=CHAIN_NOT_SUPPORTED.format(2, 3)):
             chain([tg1, tg2], [tg3, tg4, tg5])
 
     def test_set_xcomargs_dependencies_works_recursively(self):
@@ -507,7 +539,10 @@ class TestBaseOperator:
 
     def test_set_xcomargs_dependencies_error_when_outside_dag(self):
         op1 = BaseOperator(task_id="op1")
-        with pytest.raises(ValueError):
+        with pytest.raises(
+            ValueError,
+            match=r"Tried to create relationships between tasks that don't have Dags yet. Set the Dag for at least one task and try again: \[<Task\(MockOperator\): op2>, <Task\(BaseOperator\): op1>\]",
+        ):
             MockOperator(task_id="op2", arg1=op1.output)
 
     def test_cannot_change_dag(self):
@@ -650,6 +685,41 @@ class TestBaseOperator:
         result = task.render_template(content, context)
         assert result == expected_output
 
+    @pytest.mark.parametrize(
+        ("dag_native", "op_native", "content", "context", "expected_result", "expected_type"),
+        [
+            # Operator overrides DAG
+            (False, True, "{{ foo }}", {"foo": ["bar1", "bar2"]}, ["bar1", "bar2"], list),
+            (True, False, "{{ foo }}", {"foo": ["bar1", "bar2"]}, "['bar1', 'bar2']", str),
+            # Operator inherits from DAG (None = inherit)
+            (True, None, "{{ foo }}", {"foo": ["bar1", "bar2"]}, ["bar1", "bar2"], list),
+            (False, None, "{{ foo }}", {"foo": ["bar1", "bar2"]}, "['bar1', 'bar2']", str),
+            # No DAG context
+            (None, None, "{{ foo }}", {"foo": ["bar1", "bar2"]}, "['bar1', 'bar2']", str),
+            (None, True, "{{ foo }}", {"foo": ["bar1", "bar2"]}, ["bar1", "bar2"], list),
+            # Native rendering preserves various types
+            (None, True, "{{ foo }}", {"foo": 42}, 42, int),
+            (None, True, "{{ foo }}", {"foo": {"key": "value"}}, {"key": "value"}, dict),
+            (None, True, "{{ foo }}", {"foo": True}, True, bool),
+            (None, True, "{{ ds }}", {"ds": date(2018, 12, 6)}, date(2018, 12, 6), date),
+        ],
+    )
+    def test_operator_render_template_as_native_obj(
+        self, dag_native, op_native, content, context, expected_result, expected_type
+    ):
+        """Test operator render_template_as_native_obj overrides DAG settings and preserves types."""
+        if dag_native is not None:
+            with DAG(
+                "test-dag", schedule=None, start_date=DEFAULT_DATE, render_template_as_native_obj=dag_native
+            ):
+                task = BaseOperator(task_id="op1", render_template_as_native_obj=op_native)
+        else:
+            task = BaseOperator(task_id="op1", render_template_as_native_obj=op_native)
+
+        result = task.render_template(content, context)
+        assert result == expected_result
+        assert isinstance(result, expected_type)
+
     def test_render_template_fields(self):
         """Verify if operator attributes are correctly templated."""
         task = MockOperator(task_id="op1", arg1="{{ foo }}", arg2="{{ bar }}")
@@ -687,7 +757,7 @@ class TestBaseOperator:
         task.render_template_fields({})
         assert task.arg2 == "foo_barbarbar"
 
-    @pytest.mark.parametrize(("content",), [(object(),), (uuid.uuid4(),)])
+    @pytest.mark.parametrize("content", [object(), uuid.uuid4()])
     def test_render_template_fields_no_change(self, content):
         """Tests if non-templatable types remain unchanged."""
         task = BaseOperator(task_id="op1")
@@ -743,8 +813,48 @@ class TestBaseOperator:
         task.render_template_fields(context={"foo": "whatever", "bar": "whatever"})
         assert mock_jinja_env.call_count == 1
 
+    def test_validate_start_from_trigger_kwargs(self):
+        MockOperator.start_from_trigger = True
+
+        with pytest.raises(
+            ValueError,
+            match="MockOperator with task_id 'one' has a callable in trigger kwargs named "
+            "'arg2', which is not allowed when start_from_trigger is enabled.",
+        ):
+            MockOperator(task_id="one", arg1="{{ foo }}", arg2=lambda context, jinja_env: "bar")
+
+    def test_params_source(self):
+        # Test bug when copying an operator attached to a Dag
+        with DAG(
+            "dag0",
+            params=ParamsDict(
+                {
+                    "param from Dag": "value1",
+                    "overwritten by task": "value 2",
+                }
+            ),
+            schedule=None,
+            start_date=DEFAULT_DATE,
+        ):
+            op1 = MockOperator(
+                task_id="task1",
+                params=ParamsDict(
+                    {
+                        "overwritten by task": "value 3",
+                        "param from task": "value 4",
+                    }
+                ),
+            )
+
+        for key, expected_source in (
+            ("param from Dag", "dag"),
+            ("overwritten by task", "task"),
+            ("param from task", "task"),
+        ):
+            assert op1.params.get_param(key).source == expected_source
+
     def test_deepcopy(self):
-        # Test bug when copying an operator attached to a DAG
+        # Test bug when copying an operator attached to a Dag
         with DAG("dag0", schedule=None, start_date=DEFAULT_DATE) as dag:
 
             @dag.task
@@ -765,7 +875,7 @@ class TestBaseOperator:
             pass
 
         # The following throws an exception if metaclass breaks MRO:
-        #   airflow.exceptions.AirflowException: Invalid arguments were passed to Branch (task_id: test). Invalid arguments were:
+        #   airflow.sdk.exceptions.AirflowException: Invalid arguments were passed to Branch (task_id: test). Invalid arguments were:
         #   **kwargs: {'sql': 'sql', 'follow_task_ids_if_true': ['x'], 'follow_task_ids_if_false': ['y']}
         op = Branch(
             task_id="test",
@@ -899,6 +1009,30 @@ def test_render_template_fields_logging(
         assert not_expected_log not in caplog.text
 
 
+@pytest.mark.enable_redact
+def test_render_template_fields_secret_masking(caplog):
+    """Test that sensitive values are masked in Jinja template rendering exceptions."""
+    masker = _secrets_masker()
+    masker.reset_masker()
+
+    masker.sensitive_variables_fields = ["password", "secret", "token"]
+
+    mask_secret("mysecretpassword", "password")
+
+    task = MockOperator(task_id="op1", arg1="{{ password + 1 }}")
+    context = {"password": "mysecretpassword"}
+
+    with (
+        pytest.raises(TypeError),
+        caplog.at_level(logging.ERROR, logger="airflow.sdk.definitions.templater"),
+    ):
+        task.render_template_fields(context=context)
+
+    assert "mysecretpassword" not in caplog.text
+    assert "Template: '{{ password + 1 }}'" in caplog.text
+    assert "Exception rendering Jinja template for task 'op1', field 'arg1'" in caplog.text
+
+
 class HelloWorldOperator(BaseOperator):
     log = structlog.get_logger(__name__)
 
@@ -933,10 +1067,12 @@ class TestExecutorSafeguard:
                 "event": "ExtendedHelloWorldOperator.execute cannot be called outside of the Task Runner!",
                 "level": "warning",
                 "timestamp": mock.ANY,
+                "logger": "tests.task_sdk.bases.test_operator",
+                "loc": mock.ANY,
             },
         ]
 
-    def test_decorated_operators(self, captured_logs):
+    def test_decorated_operators(self, caplog):
         with DAG("d1") as dag:
 
             @dag.task(task_id="task_id", dag=dag)
@@ -947,15 +1083,13 @@ class TestExecutorSafeguard:
             op = say_hello()
 
         op.operator.execute(context={})
-        assert captured_logs == [
-            {
-                "event": "HelloWorldOperator.execute cannot be called outside of the Task Runner!",
-                "level": "warning",
-                "timestamp": mock.ANY,
-            },
-        ]
+        assert {
+            "event": "HelloWorldOperator.execute cannot be called outside of the Task Runner!",
+            "log_level": "warning",
+        } in caplog
 
-    def test_python_op(self, captured_logs):
+    @pytest.mark.log_level(logging.WARNING)
+    def test_python_op(self, caplog):
         from airflow.providers.standard.operators.python import PythonOperator
 
         with DAG("d1"):
@@ -969,13 +1103,10 @@ class TestExecutorSafeguard:
                 python_callable=say_hello,
             )
         op.execute(context={}, PythonOperator__sentinel=ExecutorSafeguard.sentinel_value)
-        assert captured_logs == [
-            {
-                "event": "HelloWorldOperator.execute cannot be called outside of the Task Runner!",
-                "level": "warning",
-                "timestamp": mock.ANY,
-            },
-        ]
+        assert {
+            "event": "HelloWorldOperator.execute cannot be called outside of the Task Runner!",
+            "log_level": "warning",
+        } in caplog
 
 
 def test_partial_default_args():
@@ -1009,3 +1140,154 @@ def test_partial_default_args():
     assert op.arg2 == "b"
     assert op.arg3 == 3
     assert op.queue == "THIS"
+
+
+@pytest.fixture
+def fresh_process_loop_state():
+    """
+    Mimic a freshly started task-runner process: no loop set and ``set_event_loop()`` never called.
+
+    In that state ``asyncio.get_event_loop()`` emits ``DeprecationWarning: There is no current event
+    loop`` when it has to create a loop (Python 3.12+) or raises (Python 3.14+).
+    """
+    with warnings.catch_warnings():
+        # The policy API is deprecated on Python 3.14; it is still the only way to reset this state.
+        warnings.simplefilter("ignore", DeprecationWarning)
+        previous = asyncio.get_event_loop_policy()
+        asyncio.set_event_loop_policy(asyncio.DefaultEventLoopPolicy())
+        try:
+            yield
+        finally:
+            asyncio.set_event_loop_policy(previous)
+
+
+def _deprecation_warnings(caught: list[warnings.WarningMessage]) -> list[str]:
+    return [str(w.message) for w in caught if issubclass(w.category, DeprecationWarning)]
+
+
+class TestBaseAsyncOperator:
+    class AsyncOperator(BaseAsyncOperator):
+        async def aexecute(self, context):
+            await asyncio.sleep(0)
+            return "done"
+
+    def test_is_async(self):
+        assert self.AsyncOperator(task_id="async_op").is_async is True
+
+    def test_execute_requires_aexecute(self):
+        with pytest.raises(NotImplementedError):
+            BaseAsyncOperator(task_id="async_op").execute({})
+
+    @pytest.mark.usefixtures("fresh_process_loop_state")
+    @pytest.mark.parametrize("execution_timeout", [None, timedelta(seconds=5)], ids=["no-timeout", "timeout"])
+    def test_execute_runs_aexecute_without_deprecation_warning(self, execution_timeout):
+        op = self.AsyncOperator(task_id="async_op", execution_timeout=execution_timeout)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            assert op.execute({}) == "done"
+
+        assert _deprecation_warnings(caught) == []
+        # The loop execute() ran on is closed and not left behind as the thread's current loop.
+        with pytest.raises(RuntimeError):
+            asyncio.get_event_loop()
+
+    def test_execute_enforces_execution_timeout(self):
+        class SlowOperator(BaseAsyncOperator):
+            async def aexecute(self, context):
+                await asyncio.sleep(60)
+
+        op = SlowOperator(task_id="slow_op", execution_timeout=timedelta(milliseconds=50))
+
+        with pytest.raises(asyncio.TimeoutError):
+            op.execute({})
+
+
+class TestEventLoop:
+    """``event_loop()`` hands synchronous code a loop it owns, through ``asyncio.Runner``."""
+
+    @pytest.mark.usefixtures("fresh_process_loop_state")
+    def test_creates_and_closes_own_loop_without_deprecation_warning(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with event_loop() as loop:
+                assert not loop.is_closed()
+                assert loop.run_until_complete(asyncio.sleep(0, result="ran")) == "ran"
+
+        assert _deprecation_warnings(caught) == []
+        assert loop.is_closed()
+        # Nothing is left behind as the thread's current loop.
+        with pytest.raises(RuntimeError):
+            asyncio.get_event_loop()
+
+    @pytest.mark.usefixtures("fresh_process_loop_state")
+    def test_second_use_after_cleanup_still_works(self):
+        with event_loop() as first:
+            pass
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with event_loop() as second:
+                assert second.run_until_complete(asyncio.sleep(0, result="ran")) == "ran"
+
+        assert _deprecation_warnings(caught) == []
+        assert first.is_closed()
+        assert second.is_closed()
+
+    def test_loop_outlives_run_until_complete_calls(self):
+        """Unlike ``asyncio.run()``, work scheduled in one run is still there for the next."""
+        with event_loop() as loop:
+            release = asyncio.Event()
+
+            async def wait_for_release():
+                await release.wait()
+                return "released"
+
+            pending = loop.create_task(wait_for_release())
+            assert loop.run_until_complete(asyncio.sleep(0, result="first run")) == "first run"
+            assert not pending.done()
+
+            release.set()
+            assert loop.run_until_complete(pending) == "released"
+
+    def test_pending_tasks_are_cancelled_on_exit(self):
+        cleaned_up = False
+
+        async def never_finishes():
+            nonlocal cleaned_up
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                cleaned_up = True
+                raise
+
+        with event_loop() as loop:
+            pending = loop.create_task(never_finishes())
+            # Let the task start so cancellation reaches its body.
+            loop.run_until_complete(asyncio.sleep(0))
+
+        assert pending.cancelled()
+        assert cleaned_up
+        assert loop.is_closed()
+
+    def test_leaves_loop_already_set_open_but_does_not_reuse_it(self):
+        existing = asyncio.new_event_loop()
+        asyncio.set_event_loop(existing)
+        try:
+            with event_loop() as loop:
+                assert loop is not existing
+                assert loop.run_until_complete(asyncio.sleep(0, result="ran")) == "ran"
+            assert loop.is_closed()
+            assert not existing.is_closed()
+        finally:
+            existing.close()
+            asyncio.set_event_loop(None)
+
+    @pytest.mark.asyncio
+    async def test_refuses_running_loop(self):
+        running = asyncio.get_running_loop()
+
+        with pytest.raises(RuntimeError, match="running event loop"):
+            with event_loop():
+                pass
+
+        assert not running.is_closed()

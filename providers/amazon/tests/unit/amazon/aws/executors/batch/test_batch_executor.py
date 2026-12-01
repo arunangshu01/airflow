@@ -16,18 +16,20 @@
 # under the License.
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import logging
 import os
 from unittest import mock
+from unittest.mock import patch
+from uuid import UUID, uuid4
 
 import pytest
 import yaml
 from botocore.exceptions import ClientError, NoCredentialsError
 from semver import VersionInfo
 
-from airflow.exceptions import AirflowException
 from airflow.executors.base_executor import BaseExecutor
 from airflow.models import TaskInstance
 from airflow.models.taskinstancekey import TaskInstanceKey
@@ -42,13 +44,25 @@ from airflow.providers.amazon.aws.executors.batch.utils import (
     CONFIG_GROUP_NAME,
     AllBatchConfigKeys,
 )
+from airflow.providers.common.compat.sdk import AirflowException, conf
 from airflow.utils.helpers import convert_camel_to_snake
-from airflow.utils.state import State
+from airflow.utils.state import State, TaskInstanceState
 from airflow.version import version as airflow_version_str
 
 from tests_common import RUNNING_TESTS_AGAINST_AIRFLOW_PACKAGES
 from tests_common.test_utils.config import conf_vars
-from tests_common.test_utils.version_compat import AIRFLOW_V_3_0_PLUS
+from tests_common.test_utils.version_compat import (
+    AIRFLOW_V_3_0_PLUS,
+    AIRFLOW_V_3_1_PLUS,
+    AIRFLOW_V_3_3_PLUS,
+    AIRFLOW_V_3_4_PLUS,
+)
+
+if hasattr(BaseExecutor, "get_task_key"):
+    from airflow.executors.workloads.types import TaskInstanceUuid
+
+    if not AIRFLOW_V_3_4_PLUS:
+        from airflow.models.taskinstancehistory import TaskInstanceHistory
 
 airflow_version = VersionInfo(*map(int, airflow_version_str.split(".")[:3]))
 ARN1 = "arn1"
@@ -87,7 +101,7 @@ def mock_executor(set_env_vars) -> AwsBatchExecutor:
 
 @pytest.fixture(autouse=True)
 def mock_airflow_key():
-    return mock.Mock(spec=list)
+    return mock.Mock(spec=TaskInstanceKey)
 
 
 @pytest.fixture(autouse=True)
@@ -107,10 +121,10 @@ class TestBatchJobCollection:
         self.collection = BatchJobCollection()
         # Add first task
         self.first_job_id = "001"
-        self.first_airflow_key = mock.Mock(spec=tuple)
+        self.first_airflow_key = mock.Mock(spec=TaskInstanceKey)
         self.collection.add_job(
             job_id=self.first_job_id,
-            airflow_task_key=self.first_airflow_key,
+            airflow_workload_key=self.first_airflow_key,
             airflow_cmd="command1",
             queue="queue1",
             exec_config={},
@@ -118,10 +132,10 @@ class TestBatchJobCollection:
         )
         # Add second task
         self.second_job_id = "002"
-        self.second_airflow_key = mock.Mock(spec=tuple)
+        self.second_airflow_key = mock.Mock(spec=TaskInstanceKey)
         self.collection.add_job(
             job_id=self.second_job_id,
-            airflow_task_key=self.second_airflow_key,
+            airflow_workload_key=self.second_airflow_key,
             airflow_cmd="command2",
             queue="queue2",
             exec_config={},
@@ -143,6 +157,21 @@ class TestBatchJobCollection:
         self.collection.pop_by_id(self.first_job_id)
         assert len(self.collection) == 1
         assert self.collection.get_all_jobs() == [self.second_job_id]
+
+    def test_remove_job(self):
+        """Test remove_job() clears every mapping and returns the workload key"""
+        assert self.collection.remove_job(self.first_job_id) is self.first_airflow_key
+        assert self.collection.get_all_jobs() == [self.second_job_id]
+        assert self.first_job_id not in self.collection.id_to_failure_counts
+        assert self.first_job_id not in self.collection.id_to_job_info
+        assert self.first_airflow_key not in self.collection.key_to_id
+
+    def test_remove_job_tolerates_partially_cleaned_state(self):
+        """remove_job() must not raise where pop_by_id() would"""
+        del self.collection.key_to_id[self.first_airflow_key]
+        assert self.collection.remove_job(self.first_job_id) is self.first_airflow_key
+        assert self.first_job_id not in self.collection.id_to_key
+        assert self.collection.remove_job("untracked-job-id") is None
 
 
 class TestBatchJob:
@@ -189,7 +218,7 @@ class TestAwsBatchExecutor:
 
     def test_execute(self, mock_executor):
         """Test execution from end-to-end"""
-        airflow_key = mock.Mock(spec=tuple)
+        airflow_key = mock.Mock(spec=TaskInstanceKey)
         airflow_cmd = ["1", "2"]
 
         mock_executor.batch.submit_job.return_value = {"jobId": MOCK_JOB_ID, "jobName": "some-job-name"}
@@ -208,23 +237,37 @@ class TestAwsBatchExecutor:
 
         workload = mock.Mock(spec=ExecuteTask)
         workload.ti = mock.Mock(spec=TaskInstance)
+        workload.ti.id = uuid4()
         workload.ti.key = mock_airflow_key()
+        workload.ti.queue = "some-job-queue"
         tags_exec_config = [{"key": "FOO", "value": "BAR"}]
         workload.ti.executor_config = {"tags": tags_exec_config}
         ser_workload = json.dumps({"test_key": "test_value"})
         workload.model_dump_json.return_value = ser_workload
 
+        if AIRFLOW_V_3_4_PLUS:
+            from airflow.executors.workloads.base import WorkloadType
+
+            workload.type = WorkloadType.EXECUTE_TASK
+            workload.key = workload.ti.key
+            task_queue = mock_executor.executor_queues[WorkloadType.EXECUTE_TASK]
+        else:
+            task_queue = mock_executor.queued_tasks
+
+        executor_key = (
+            TaskInstanceUuid(workload.ti.id) if mock_executor.supports_task_instance_uuid else workload.ti.key
+        )
         mock_executor.queue_workload(workload, mock.Mock())
 
         mock_executor.batch.submit_job.return_value = {"jobId": ARN1, "jobName": "some-job-name"}
 
-        assert mock_executor.queued_tasks[workload.ti.key] == workload
+        assert task_queue[executor_key] == workload
         assert len(mock_executor.pending_jobs) == 0
         assert len(mock_executor.running) == 0
         mock_executor._process_workloads([workload])
-        assert len(mock_executor.queued_tasks) == 0
+        assert len(task_queue) == 0
         assert len(mock_executor.running) == 1
-        assert workload.ti.key in mock_executor.running
+        assert executor_key in mock_executor.running
         assert len(mock_executor.pending_jobs) == 1
         assert mock_executor.pending_jobs[0].command == [
             "python",
@@ -263,10 +306,112 @@ class TestAwsBatchExecutor:
         assert len(mock_executor.active_workers) == 1
         # Get the job_id for this task key
         job_id = next(
-            job_id for job_id, key in mock_executor.active_workers.id_to_key.items() if key == workload.ti.key
+            job_id for job_id, key in mock_executor.active_workers.id_to_key.items() if key == executor_key
         )
         assert job_id == ARN1
-        running_state_mock.assert_called_once_with(workload.ti.key, ARN1)
+        running_state_mock.assert_called_once_with(executor_key, ARN1)
+
+    @pytest.mark.skipif(not AIRFLOW_V_3_3_PLUS, reason="Test requires Airflow 3.3+")
+    @mock.patch("airflow.providers.amazon.aws.executors.batch.batch_executor.AwsBatchExecutor.running_state")
+    def test_task_sdk_callback(self, running_state_mock, mock_airflow_key, mock_executor, mock_cmd):
+        """Test task sdk execution for callbacks from end-to-end."""
+        from airflow.executors.workloads import ExecuteCallback
+
+        workload = mock.Mock(spec=ExecuteCallback)
+        workload.callback = mock.Mock()
+        workload.callback.key = mock_airflow_key()
+        workload.key = workload.callback.key
+        if AIRFLOW_V_3_4_PLUS:
+            from airflow.executors.workloads.base import WorkloadType
+
+            workload.type = WorkloadType.EXECUTE_CALLBACK
+        ser_workload = json.dumps({"test_key": "test_value"})
+        workload.model_dump_json.return_value = ser_workload
+
+        mock_executor.queue_workload(workload, mock.Mock())
+
+        mock_executor.batch.submit_job.return_value = {"jobId": ARN1, "jobName": "some-job-name"}
+
+        assert mock_executor.queued_callbacks[workload.callback.key] == workload
+        assert len(mock_executor.pending_jobs) == 0
+        assert len(mock_executor.running) == 0
+        mock_executor._process_workloads([workload])
+        assert len(mock_executor.queued_callbacks) == 0
+        assert len(mock_executor.running) == 1
+        assert workload.callback.key in mock_executor.running
+        assert len(mock_executor.pending_jobs) == 1
+        assert mock_executor.pending_jobs[0].command == [
+            "python",
+            "-m",
+            "airflow.sdk.execution_time.execute_workload",
+            "--json-string",
+            '{"test_key": "test_value"}',
+        ]
+
+        mock_executor.attempt_submit_jobs()
+        mock_executor.batch.submit_job.assert_called_once()
+        assert len(mock_executor.pending_jobs) == 0
+        mock_executor.batch.submit_job.assert_called_once_with(
+            jobDefinition="some-job-def",
+            jobName="some-job-name",
+            jobQueue="some-job-queue",
+            containerOverrides={
+                "command": [
+                    "python",
+                    "-m",
+                    "airflow.sdk.execution_time.execute_workload",
+                    "--json-string",
+                    ser_workload,
+                ],
+                "environment": [
+                    {
+                        "name": "AIRFLOW_IS_EXECUTOR_CONTAINER",
+                        "value": "true",
+                    },
+                ],
+            },
+        )
+
+        # Task is stored in active worker.
+        assert len(mock_executor.active_workers) == 1
+        # Get the job_id for this task key
+        job_id = next(
+            job_id
+            for job_id, key in mock_executor.active_workers.id_to_key.items()
+            if key == workload.callback.key
+        )
+        assert job_id == ARN1
+        running_state_mock.assert_called_once_with(workload.callback.key, ARN1)
+
+    @pytest.mark.skipif(not AIRFLOW_V_3_3_PLUS, reason="Test requires Airflow 3.3+")
+    @mock.patch("airflow.providers.amazon.aws.executors.batch.batch_executor.AwsBatchExecutor.running_state")
+    def test_task_sdk_callback_with_queue(self, running_state_mock, mock_airflow_key, mock_executor):
+        """Test task sdk execution for callbacks with queue from end-to-end."""
+        from airflow.executors.workloads import ExecuteCallback
+
+        workload = mock.Mock(spec=ExecuteCallback)
+        workload.callback = mock.Mock()
+        workload.callback.key = mock_airflow_key()
+        workload.callback.data = {"queue": "fast-queue"}
+        workload.key = workload.callback.key
+        if AIRFLOW_V_3_4_PLUS:
+            from airflow.executors.workloads.base import WorkloadType
+
+            workload.type = WorkloadType.EXECUTE_CALLBACK
+
+        mock_executor.queue_workload(workload, mock.Mock())
+
+        mock_executor.batch.submit_job.return_value = {"jobId": ARN1, "jobName": "some-job-name"}
+
+        assert mock_executor.queued_callbacks[workload.callback.key] == workload
+        assert len(mock_executor.pending_jobs) == 0
+        assert len(mock_executor.running) == 0
+        mock_executor._process_workloads([workload])
+        assert len(mock_executor.queued_callbacks) == 0
+        assert len(mock_executor.running) == 1
+        assert workload.callback.key in mock_executor.running
+        assert len(mock_executor.pending_jobs) == 1
+        assert mock_executor.pending_jobs[0].queue == "fast-queue"
 
     @mock.patch.object(batch_executor, "calculate_next_attempt_delay", return_value=dt.timedelta(seconds=0))
     def test_attempt_all_jobs_when_some_jobs_fail(self, _, mock_executor):
@@ -303,7 +448,7 @@ class TestAwsBatchExecutor:
             submit_job_args["containerOverrides"]["command"] = airflow_commands[i]
             assert mock_executor.batch.submit_job.call_args_list[i].kwargs == submit_job_args
         assert len(mock_executor.pending_jobs) == 1
-        mock_executor.pending_jobs[0].command == airflow_cmd1
+        assert mock_executor.pending_jobs[0].command == airflow_cmd1
         assert len(mock_executor.active_workers.get_all_jobs()) == 1
 
         # Add more tasks to pending_jobs. This simulates tasks being scheduled by Airflow
@@ -323,7 +468,7 @@ class TestAwsBatchExecutor:
             submit_job_args["containerOverrides"]["command"] = airflow_commands[i]
             assert mock_executor.batch.submit_job.call_args_list[i].kwargs == submit_job_args
         assert len(mock_executor.pending_jobs) == 1
-        mock_executor.pending_jobs[0].command == airflow_cmd1
+        assert mock_executor.pending_jobs[0].command == airflow_cmd1
         assert len(mock_executor.active_workers.get_all_jobs()) == 3
 
         airflow_commands.append(airflow_cmd1)
@@ -386,7 +531,7 @@ class TestAwsBatchExecutor:
 
     def test_attempt_submit_jobs_failure(self, mock_executor):
         mock_executor.batch.submit_job.side_effect = NoCredentialsError()
-        mock_executor.execute_async("airflow_key", "airflow_cmd")
+        mock_executor.execute_async(mock.Mock(spec=TaskInstanceKey), "airflow_cmd")
         assert len(mock_executor.pending_jobs) == 1
         with pytest.raises(NoCredentialsError, match="Unable to locate credentials"):
             mock_executor.attempt_submit_jobs()
@@ -407,7 +552,10 @@ class TestAwsBatchExecutor:
     @mock.patch.object(batch_executor, "calculate_next_attempt_delay", return_value=dt.timedelta(seconds=0))
     def test_task_retry_on_api_failure(self, _, mock_executor, caplog):
         """Test API failure retries"""
-        airflow_keys = ["TaskInstanceKey1", "TaskInstanceKey2"]
+        airflow_keys = [
+            TaskInstanceKey("dag", "task1", "run", 1, -1),
+            TaskInstanceKey("dag", "task2", "run", 1, -1),
+        ]
         airflow_cmds = [["1", "2"], ["3", "4"]]
 
         mock_executor.execute_async(airflow_keys[0], airflow_cmds[0])
@@ -444,7 +592,7 @@ class TestAwsBatchExecutor:
         mock_executor.sync_running_jobs()
         for i in range(2):
             assert (
-                f"Airflow task {airflow_keys[i]} failed due to {jobs[i]['statusReason']}. Failure 1 out of {mock_executor.MAX_SUBMIT_JOB_ATTEMPTS} occurred on {jobs[i]['jobId']}. Rescheduling."
+                f"Airflow workload {airflow_keys[i]} failed due to {jobs[i]['statusReason']}. Failure 1 out of {mock_executor.max_submit_job_attempts} occurred on {jobs[i]['jobId']}. Rescheduling."
                 in caplog.messages[i]
             )
 
@@ -453,7 +601,7 @@ class TestAwsBatchExecutor:
         mock_executor.sync_running_jobs()
         for i in range(2):
             assert (
-                f"Airflow task {airflow_keys[i]} failed due to {jobs[i]['statusReason']}. Failure 2 out of {mock_executor.MAX_SUBMIT_JOB_ATTEMPTS} occurred on {jobs[i]['jobId']}. Rescheduling."
+                f"Airflow workload {airflow_keys[i]} failed due to {jobs[i]['statusReason']}. Failure 2 out of {mock_executor.max_submit_job_attempts} occurred on {jobs[i]['jobId']}. Rescheduling."
                 in caplog.messages[i]
             )
 
@@ -461,7 +609,10 @@ class TestAwsBatchExecutor:
         mock_executor.attempt_submit_jobs()
         mock_executor.sync_running_jobs()
         for i in range(2):
-            assert f"Airflow task {airflow_keys[i]} has failed a maximum of {mock_executor.MAX_SUBMIT_JOB_ATTEMPTS} times. Marking as failed"
+            assert (
+                f"Airflow workload {airflow_keys[i]} has failed a maximum of {mock_executor.max_submit_job_attempts} times. Marking as failed"
+                in caplog.text
+            )
 
     @mock.patch("airflow.providers.amazon.aws.executors.batch.batch_executor.exponential_backoff_retry")
     def test_sync_unhealthy_boto_connection(self, mock_exponentional_backoff_retry, mock_executor):
@@ -475,10 +626,10 @@ class TestAwsBatchExecutor:
         caplog.set_level("DEBUG")
         assert len(mock_executor.active_workers.get_all_jobs()) == 0
         mock_executor.sync_running_jobs()
-        assert "No active Airflow tasks, skipping sync" in caplog.messages[0]
+        assert "No active Airflow workloads, skipping sync" in caplog.messages[0]
 
     def test_sync_client_error(self, mock_executor, caplog):
-        mock_executor.execute_async("airflow_key", "airflow_cmd")
+        mock_executor.execute_async(mock.Mock(spec=TaskInstanceKey), "airflow_cmd")
         assert len(mock_executor.pending_jobs) == 1
         mock_resp = {
             "Error": {
@@ -494,7 +645,7 @@ class TestAwsBatchExecutor:
     def test_sync_exception(self, mock_executor, caplog):
         mock_executor.active_workers.add_job(
             job_id="job_id",
-            airflow_task_key="airflow_key",
+            airflow_workload_key="airflow_key",
             airflow_cmd="command",
             queue="queue",
             exec_config={},
@@ -542,6 +693,159 @@ class TestAwsBatchExecutor:
         # Task is immediately failed
         fail_mock.assert_called_once()
         assert success_mock.call_count == 0
+
+    @staticmethod
+    def _describe_jobs_response(*job_id_status_pairs: tuple[str, str]) -> dict:
+        return {
+            "jobs": [
+                {
+                    "jobName": "some-job-name",
+                    "jobId": job_id,
+                    "jobQueue": "some-job-queue",
+                    "status": status,
+                    "statusReason": "",
+                    "createdAt": dt.datetime.now().timestamp(),
+                    "jobDefinition": "some-job-def",
+                }
+                for job_id, status in job_id_status_pairs
+            ]
+        }
+
+    @mock.patch.object(BaseExecutor, "fail")
+    @mock.patch.object(BaseExecutor, "success")
+    def test_sync_evicts_job_that_cannot_be_synced(self, success_mock, fail_mock, mock_executor):
+        """
+        An error while handling one job must evict that job and fail its workload,
+        without blocking the handling of the remaining jobs in the same cycle.
+        """
+        poisoned_key = mock.Mock(spec=TaskInstanceKey)
+        healthy_key = mock.Mock(spec=TaskInstanceKey)
+        for job_id, key in (("001", poisoned_key), ("002", healthy_key)):
+            mock_executor.active_workers.add_job(
+                job_id=job_id,
+                airflow_workload_key=key,
+                airflow_cmd="airflow_cmd",
+                queue="queue",
+                exec_config={},
+                attempt_number=1,
+            )
+        # Partially cleaned bookkeeping (e.g. left behind by a duplicate submission for
+        # the same workload key) makes pop_by_id raise KeyError for this job forever.
+        del mock_executor.active_workers.key_to_id[poisoned_key]
+        mock_executor.batch.describe_jobs.return_value = self._describe_jobs_response(
+            ("001", "SUCCEEDED"), ("002", "SUCCEEDED")
+        )
+
+        mock_executor.sync_running_jobs()
+
+        fail_mock.assert_called_once_with(poisoned_key)
+        success_mock.assert_called_once_with(healthy_key)
+        assert len(mock_executor.active_workers) == 0
+        assert mock_executor.active_workers.get_all_jobs() == []
+
+    @mock.patch.object(BaseExecutor, "fail")
+    def test_sync_eviction_survives_fail_raising(self, fail_mock, mock_executor, mock_airflow_key):
+        """Even fail() blowing up during eviction must not leave the job tracked."""
+        airflow_key = mock_airflow_key()
+        mock_executor.active_workers.add_job(
+            job_id="001",
+            airflow_workload_key=airflow_key,
+            airflow_cmd="airflow_cmd",
+            queue="queue",
+            exec_config={},
+            attempt_number=1,
+        )
+        del mock_executor.active_workers.key_to_id[airflow_key]
+        mock_executor.batch.describe_jobs.return_value = self._describe_jobs_response(("001", "SUCCEEDED"))
+        fail_mock.side_effect = RuntimeError("fail() also broken")
+
+        mock_executor.sync_running_jobs()
+
+        assert mock_executor.active_workers.get_all_jobs() == []
+        assert "001" not in mock_executor.active_workers.id_to_key
+
+    @mock.patch.object(BaseExecutor, "fail")
+    @mock.patch.object(BaseExecutor, "success")
+    def test_sync_eviction_fails_workload_already_removed_from_collection(
+        self, success_mock, fail_mock, mock_executor, mock_airflow_key
+    ):
+        """
+        When the error strikes after pop_by_id() already removed the job (here success()
+        itself raising), the collection can no longer resolve the workload key, so the
+        key snapshotted before handling must be used to fail the workload instead of
+        leaving it with no terminal state.
+        """
+        airflow_key = mock_airflow_key()
+        mock_executor.active_workers.add_job(
+            job_id="001",
+            airflow_workload_key=airflow_key,
+            airflow_cmd="airflow_cmd",
+            queue="queue",
+            exec_config={},
+            attempt_number=1,
+        )
+        mock_executor.batch.describe_jobs.return_value = self._describe_jobs_response(("001", "SUCCEEDED"))
+        success_mock.side_effect = RuntimeError("state change failed")
+
+        mock_executor.sync_running_jobs()
+
+        fail_mock.assert_called_once_with(airflow_key)
+        assert mock_executor.active_workers.get_all_jobs() == []
+        assert airflow_key not in mock_executor.active_workers.key_to_id
+
+    @mock.patch.object(BaseExecutor, "fail")
+    @mock.patch.object(BaseExecutor, "success")
+    def test_sync_reraises_credential_errors_instead_of_evicting(
+        self, success_mock, fail_mock, mock_executor, mock_airflow_key
+    ):
+        """
+        Credential problems are executor-wide, not job-specific: they must propagate to
+        sync()'s connection handling rather than evict the job they happened to surface on.
+        """
+        airflow_key = mock_airflow_key()
+        mock_executor.active_workers.add_job(
+            job_id="001",
+            airflow_workload_key=airflow_key,
+            airflow_cmd="airflow_cmd",
+            queue="queue",
+            exec_config={},
+            attempt_number=1,
+        )
+        mock_executor.batch.describe_jobs.return_value = self._describe_jobs_response(("001", "SUCCEEDED"))
+        success_mock.side_effect = ClientError(
+            {"Error": {"Code": "ExpiredTokenException", "Message": "token expired"}}, "SomeBotoOperation"
+        )
+
+        with pytest.raises(ClientError):
+            mock_executor.sync_running_jobs()
+
+        fail_mock.assert_not_called()
+
+    @mock.patch.object(AwsBatchExecutor, "attempt_submit_jobs")
+    @mock.patch.object(BaseExecutor, "fail")
+    def test_sync_submits_pending_jobs_despite_poisoned_job(
+        self, fail_mock, attempt_submit_jobs_mock, mock_executor, mock_airflow_key
+    ):
+        """
+        The reported production impact: a job that deterministically errors during sync
+        used to abort sync() before attempt_submit_jobs(), halting all task submission
+        until a scheduler restart.
+        """
+        airflow_key = mock_airflow_key()
+        mock_executor.active_workers.add_job(
+            job_id="001",
+            airflow_workload_key=airflow_key,
+            airflow_cmd="airflow_cmd",
+            queue="queue",
+            exec_config={},
+            attempt_number=1,
+        )
+        del mock_executor.active_workers.key_to_id[airflow_key]
+        mock_executor.batch.describe_jobs.return_value = self._describe_jobs_response(("001", "SUCCEEDED"))
+
+        mock_executor.sync()
+
+        attempt_submit_jobs_mock.assert_called_once()
 
     def test_start_failure_with_invalid_permissions(self, set_env_vars):
         executor = AwsBatchExecutor()
@@ -612,7 +916,7 @@ class TestAwsBatchExecutor:
     def test_terminate_failure(self, mock_executor, caplog):
         mock_executor.active_workers.add_job(
             job_id="job_id",
-            airflow_task_key="airflow_key",
+            airflow_workload_key="airflow_key",
             airflow_cmd="command",
             queue="queue",
             exec_config={},
@@ -658,7 +962,7 @@ class TestAwsBatchExecutor:
         """
         executor.active_workers.add_job(
             job_id=job_id,
-            airflow_task_key=airflow_key,
+            airflow_workload_key=airflow_key,
             airflow_cmd="airflow_cmd",
             queue="queue",
             exec_config={},
@@ -676,7 +980,6 @@ class TestAwsBatchExecutor:
         }
         executor.batch.describe_jobs.return_value = {"jobs": [after_batch_job]}
 
-    @pytest.mark.skip(reason="Adopting task instances hasn't been ported over to Airflow 3 yet")
     def test_try_adopt_task_instances(self, mock_executor):
         """Test that executor can adopt orphaned task instances from a SchedulerJob shutdown event."""
         mock_executor.batch.describe_jobs.return_value = {
@@ -694,16 +997,195 @@ class TestAwsBatchExecutor:
         orphaned_tasks[0].external_executor_id = "001"  # Matches a running task_arn
         orphaned_tasks[1].external_executor_id = "002"  # Matches a running task_arn
         orphaned_tasks[2].external_executor_id = None  # One orphaned task has no external_executor_id
-        for task in orphaned_tasks:
-            task.try_number = 1
 
-        not_adopted_tasks = mock_executor.try_adopt_task_instances(orphaned_tasks)
+        for idx, task in enumerate(orphaned_tasks):
+            task.try_number = 1
+            task.key = mock.Mock(spec=TaskInstanceKey)
+            task.queue = "default"
+            task.executor_config = {}
+            task.id = uuid4()
+            task.dag_version_id = uuid4()
+            task.task_id = f"task_{idx}"
+            task.dag_id = "test_dag"
+            task.run_id = "test_run"
+            task.hostname = "host"
+            task.map_index = -1
+            task.region_id = UUID(int=0)
+            task.region_index = -1
+            task.pool_slots = 1
+            task.priority_weight = 1
+            task.context_carrier = {}
+            task.queued_dttm = dt.datetime(2024, 1, 1, tzinfo=dt.UTC)
+            task.dag_model = mock.Mock()
+            task.dag_model.bundle_name = "test_bundle"
+            task.dag_model.relative_fileloc = "test_dag.py"
+            task.dag_version = mock.Mock(version_data=None)
+            task.dag_run = mock.Mock()
+            task.dag_run.bundle_version = "1.0.0"
+            # ExecuteTask.make() sources version_data from the run's pinned version.
+            task.dag_run.created_dag_version = mock.Mock(version_data=None)
+            task.dag_run.context_carrier = {}
+
+            if not AIRFLOW_V_3_0_PLUS:
+                task.command_as_list.return_value = [
+                    "airflow",
+                    "tasks",
+                    "run",
+                    "dag",
+                    f"task_{idx}",
+                    "2024-01-01",
+                ]
+
+        with contextlib.ExitStack() as stack:
+            # Newer Airflow versions look up the task log address through the task instance's session, which
+            # the mocks do not have. Older versions have no such lookup: the import fails, nothing is patched.
+            with contextlib.suppress(ImportError):
+                from airflow.utils.log.task_log_address import TaskLogContext
+
+                stack.enter_context(
+                    mock.patch("airflow.executors.workloads.task.object_session", autospec=True)
+                )
+                stack.enter_context(
+                    mock.patch(
+                        "airflow.utils.log.task_log_address.prepare_task_log_contexts",
+                        autospec=True,
+                        side_effect=lambda tis, **_: {
+                            ti.id: TaskLogContext(
+                                filename_template="{dag_id}/{run_id}/{task_id}/{try_number}.log",
+                                logical_date="",
+                                data_interval_start="",
+                                data_interval_end="",
+                            )
+                            for ti in tis
+                        },
+                    )
+                )
+            not_adopted_tasks = mock_executor.try_adopt_task_instances(orphaned_tasks)
 
         mock_executor.batch.describe_jobs.assert_called_once()
         # Two of the three tasks should be adopted.
         assert len(orphaned_tasks) - 1 == len(mock_executor.active_workers)
         # The remaining one task is unable to be adopted.
         assert len(not_adopted_tasks) == 1
+
+    @pytest.mark.skipif(not AIRFLOW_V_3_0_PLUS, reason="Test requires Airflow 3+")
+    def test_serialize_workload_to_command(self, mock_executor):
+        """Test that _serialize_workload_to_command properly serializes a Task SDK workload."""
+        from airflow.executors.workloads import ExecuteTask
+
+        workload = mock.Mock(spec=ExecuteTask)
+        ser_workload = json.dumps({"test_key": "test_value"})
+        workload.model_dump_json.return_value = ser_workload
+
+        command = mock_executor._serialize_workload_to_command(workload)
+
+        assert command == [
+            "python",
+            "-m",
+            "airflow.sdk.execution_time.execute_workload",
+            "--json-string",
+            ser_workload,
+        ]
+        workload.model_dump_json.assert_called_once()
+
+    @pytest.mark.skipif(not AIRFLOW_V_3_0_PLUS, reason="Test requires Airflow 3+")
+    @mock.patch("airflow.executors.workloads.ExecuteTask")
+    def test_build_task_command_airflow3(self, mock_execute_task_class, mock_executor):
+        """Test _build_task_command for Airflow 3.x+ using Task SDK."""
+        mock_ti = mock.Mock(spec=TaskInstance)
+        mock_workload = mock.Mock()
+        ser_workload = json.dumps({"task": "data"})
+        mock_workload.model_dump_json.return_value = ser_workload
+        mock_execute_task_class.make.return_value = mock_workload
+
+        command = mock_executor._build_task_command(mock_ti)
+
+        mock_execute_task_class.make.assert_called_once_with(mock_ti)
+        assert command == [
+            "python",
+            "-m",
+            "airflow.sdk.execution_time.execute_workload",
+            "--json-string",
+            ser_workload,
+        ]
+
+    @pytest.mark.skipif(AIRFLOW_V_3_0_PLUS, reason="Test requires Airflow 2.x")
+    def test_build_task_command_airflow2(self, mock_executor):
+        """Test _build_task_command for Airflow 2.x using command_as_list."""
+        mock_ti = mock.Mock(spec=TaskInstance)
+        expected_command = ["airflow", "tasks", "run", "dag_id", "task_id", "execution_date"]
+        mock_ti.command_as_list.return_value = expected_command
+
+        command = mock_executor._build_task_command(mock_ti)
+
+        mock_ti.command_as_list.assert_called_once()
+        assert command == expected_command
+
+    @pytest.mark.skipif(not AIRFLOW_V_3_1_PLUS, reason="Multi-team support requires Airflow 3.1+")
+    def test_team_config(self):
+        """Test that the executor uses team-specific configuration when provided via self.conf."""
+        # Team name to be used throughout
+        team_name = "team_a"
+        # Patch environment to include two sets of configs for the Batch executor. One that is related to a
+        # team and one that is not. Then we will create two executors (one with a team and one without) and
+        # ensure the correct configs are used.
+        config_overrides = [
+            (f"AIRFLOW__{CONFIG_GROUP_NAME}__{AllBatchConfigKeys.JOB_QUEUE}", "some-job-queue"),
+            (f"AIRFLOW__{CONFIG_GROUP_NAME}__{AllBatchConfigKeys.JOB_DEFINITION}", "some-job-def"),
+            (f"AIRFLOW__{CONFIG_GROUP_NAME}__{AllBatchConfigKeys.JOB_NAME}", "some-job-name"),
+            (f"AIRFLOW__{CONFIG_GROUP_NAME}__{AllBatchConfigKeys.REGION_NAME}", "us-west-1"),
+            # team Config
+            (
+                f"AIRFLOW__{team_name}___{CONFIG_GROUP_NAME}__{AllBatchConfigKeys.JOB_QUEUE}",
+                "team_a_job_queue",
+            ),
+            (
+                f"AIRFLOW__{team_name}___{CONFIG_GROUP_NAME}__{AllBatchConfigKeys.JOB_DEFINITION}",
+                "team_a_job_def",
+            ),
+            (f"AIRFLOW__{team_name}___{CONFIG_GROUP_NAME}__{AllBatchConfigKeys.JOB_NAME}", "team_a_job_name"),
+            (f"AIRFLOW__{team_name}___{CONFIG_GROUP_NAME}__{AllBatchConfigKeys.REGION_NAME}", "us-west-2"),
+        ]
+        with patch("os.environ", {key.upper(): value for key, value in config_overrides}):
+            team_executor = AwsBatchExecutor(team_name=team_name)
+            submit_kwargs = batch_executor_config.build_submit_kwargs(team_executor.conf)
+
+            assert submit_kwargs["jobQueue"] == "team_a_job_queue"
+            assert submit_kwargs["jobDefinition"] == "team_a_job_def"
+            assert submit_kwargs["jobName"] == "team_a_job_name"
+
+            # Now create an executor without a team and ensure the non-team configs are used.
+            non_team_executor = AwsBatchExecutor()
+            submit_kwargs = batch_executor_config.build_submit_kwargs(non_team_executor.conf)
+
+            assert submit_kwargs["jobQueue"] == "some-job-queue"
+            assert submit_kwargs["jobDefinition"] == "some-job-def"
+            assert submit_kwargs["jobName"] == "some-job-name"
+
+    @pytest.mark.parametrize(
+        ("team_name", "expected_tags"),
+        [
+            pytest.param(None, {}, id="without_team"),
+            pytest.param(
+                "team_a",
+                {"team_name": "team_a"},
+                id="with_team",
+                marks=pytest.mark.skipif(
+                    not AIRFLOW_V_3_1_PLUS, reason="Multi-team support requires Airflow 3.1+"
+                ),
+            ),
+        ],
+    )
+    @mock.patch.object(batch_executor.Stats, "timer")
+    def test_try_adopt_task_instances_emits_team_name_tag(
+        self, mock_timer, mock_executor, team_name, expected_tags
+    ):
+        """Test that the adopt task instances duration metric is tagged with the team name."""
+        mock_executor.team_name = team_name
+
+        mock_executor.try_adopt_task_instances([])
+
+        mock_timer.assert_called_once_with("batch_executor.adopt_task_instances.duration", tags=expected_tags)
 
 
 class TestBatchExecutorConfig:
@@ -744,13 +1226,11 @@ class TestBatchExecutorConfig:
         ],
     )
     def test_executor_config_exceptions(self, bad_config, mock_executor):
-        with pytest.raises(ValueError) as raised:
+        with pytest.raises(ValueError, match='Executor Config should never override "command'):
             mock_executor.execute_async(mock_airflow_key, mock_cmd, executor_config=bad_config)
 
-        assert raised.match('Executor Config should never override "command')
-
     def test_config_defaults_are_applied(self):
-        submit_kwargs = batch_executor_config.build_submit_kwargs()
+        submit_kwargs = batch_executor_config.build_submit_kwargs(conf)
         found_keys = {convert_camel_to_snake(key): key for key in submit_kwargs.keys()}
 
         for expected_key, expected_value in CONFIG_DEFAULTS.items():
@@ -780,13 +1260,29 @@ class TestBatchExecutorConfig:
             f"AIRFLOW__{CONFIG_GROUP_NAME}__{AllBatchConfigKeys.SUBMIT_JOB_KWARGS}".upper()
         )
         os.environ[run_submit_kwargs_env_key] = json.dumps(provided_run_submit_kwargs)
-        submit_kwargs = batch_executor_config.build_submit_kwargs()
+        submit_kwargs = batch_executor_config.build_submit_kwargs(conf)
 
         # Verify that tag names are exempt from the camel-case conversion.
         assert submit_kwargs["tags"] == templated_tags
 
     @pytest.mark.parametrize(
-        "submit_job_kwargs, exec_config, expected_result",
+        ("submit_job_kwargs", "match"),
+        [
+            ({"nodeOverrides": {}}, "Multi-node jobs are not currently supported."),
+            ({"eksPropertiesOverride": {}}, "Eks jobs are not currently supported."),
+        ],
+    )
+    def test_rejects_unsupported_submit_job_kwargs(self, submit_job_kwargs, match):
+        submit_job_kwargs_env_key = (
+            f"AIRFLOW__{CONFIG_GROUP_NAME}__{AllBatchConfigKeys.SUBMIT_JOB_KWARGS}".upper()
+        )
+        os.environ[submit_job_kwargs_env_key] = json.dumps(submit_job_kwargs)
+
+        with pytest.raises(KeyError, match=match):
+            batch_executor_config.build_submit_kwargs(conf)
+
+    @pytest.mark.parametrize(
+        ("submit_job_kwargs", "exec_config", "expected_result"),
         [
             # No input submit_job_kwargs or executor overrides
             (
@@ -917,12 +1413,14 @@ class TestBatchExecutorConfig:
         )
         os.environ[submit_job_kwargs_env_key] = json.dumps(submit_job_kwargs)
 
-        mock_ti_key = mock.Mock(spec=tuple)
+        mock_ti_key = mock.Mock(spec=TaskInstanceKey)
         command = ["command"]
 
         executor = AwsBatchExecutor()
 
-        final_run_task_kwargs = executor._submit_job_kwargs(mock_ti_key, command, "queue", exec_config)
+        final_run_task_kwargs = executor._submit_job_kwargs(
+            mock_ti_key, command, expected_result["jobQueue"], exec_config
+        )
 
         assert final_run_task_kwargs == expected_result
 
@@ -930,3 +1428,95 @@ class TestBatchExecutorConfig:
         from airflow.providers.amazon.aws.executors.batch import AwsBatchExecutor as AwsBatchExecutorShortPath
 
         assert AwsBatchExecutor is AwsBatchExecutorShortPath
+
+
+@pytest.mark.skipif(not hasattr(BaseExecutor, "get_task_key"), reason="Requires executor UUID capability")
+class TestTaskIdentity:
+    @pytest.mark.parametrize(("native", "modern_queue"), [(True, True), (False, True), (False, False)])
+    @pytest.mark.parametrize("success", [False, True])
+    def test_task_results_preserve_submitted_identity(
+        self, mock_executor, task_identity_workloads, monkeypatch, native, modern_queue, success
+    ):
+        monkeypatch.setattr(batch_executor, "AIRFLOW_V_3_4_PLUS", modern_queue)
+        if not native:
+            monkeypatch.setattr(AwsBatchExecutor, "supports_task_instance_uuid", False)
+            task_identity_workloads[1].ti.try_number = 2
+        keys = [TaskInstanceUuid(w.ti.id) if native else w.ti.key for w in task_identity_workloads]
+        for workload in task_identity_workloads:
+            mock_executor.queue_workload(workload, session=None)
+        mock_executor._process_workloads(task_identity_workloads)
+        assert mock_executor.running == set(keys)
+        mock_executor.batch.submit_job.side_effect = [
+            {"jobId": name, "jobName": "job"} for name in ("remote-a", "remote-b")
+        ]
+        mock_executor.attempt_submit_jobs()
+        mock_executor.get_event_buffer()
+        mock_executor.max_submit_job_attempts = 1
+        mock_executor.batch.describe_jobs.return_value = {
+            "jobs": [{"jobId": "remote-a", "status": "SUCCEEDED" if success else "FAILED"}]
+        }
+        mock_executor.sync_running_jobs()
+        assert mock_executor.get_event_buffer() == {
+            keys[0]: (
+                TaskInstanceState.SUCCESS if success else TaskInstanceState.FAILED,
+                None,
+            )
+        }
+        assert mock_executor.running == {keys[1]}
+
+    @pytest.mark.parametrize("native", [False, True])
+    def test_adoption_captures_uuid_for_remote_task(
+        self, mock_executor, task_identity_workloads, monkeypatch, native
+    ):
+        if not native:
+            monkeypatch.setattr(AwsBatchExecutor, "supports_task_instance_uuid", False)
+        source = task_identity_workloads[0].ti
+        ti = mock.Mock(
+            spec=TaskInstance,
+            id=source.id,
+            key=source.key,
+            state=TaskInstanceState.RUNNING,
+            try_number=source.try_number,
+            queue="default",
+            executor_config={},
+        )
+        ti.external_executor_id = "remote-a"
+        expected_key = TaskInstanceUuid(ti.id) if native else ti.key
+        mock_executor.batch.describe_jobs.return_value = {
+            "jobs": [{"jobId": "remote-a", "status": "RUNNING"}]
+        }
+        with mock.patch.object(mock_executor, "_build_task_command", autospec=True, return_value=["command"]):
+            assert mock_executor.try_adopt_task_instances([ti]) == []
+        ti.id = uuid4()
+        assert mock_executor.active_workers.id_to_key["remote-a"] == expected_key
+        assert mock_executor.running == {expected_key}
+
+    @pytest.mark.db_test
+    def test_retry_does_not_adopt_previous_worker(self, mock_executor, create_task_instance, session):
+        ti = create_task_instance(state=TaskInstanceState.RUNNING, external_executor_id="previous-worker")
+        ti.task.retries = 1
+        ti.try_number = 1
+        ti.max_tries = 1
+        session.commit()
+        old_id = ti.id
+
+        if AIRFLOW_V_3_4_PLUS:
+            successor = ti.handle_failure("worker lost", session=session)
+            history = session.get(TaskInstance, old_id)
+            ti = successor
+        else:
+            ti.handle_failure("worker lost", session=session)
+            session.refresh(ti)
+            history = session.get(TaskInstanceHistory, old_id)
+
+        assert ti.state == TaskInstanceState.UP_FOR_RETRY
+        assert ti.id != old_id
+        assert ti.try_number == 2
+        assert ti.external_executor_id is None
+        assert history.external_executor_id == "previous-worker"
+        ti.state = TaskInstanceState.QUEUED
+        session.flush()
+        assert mock_executor.try_adopt_task_instances([ti]) == [ti]
+        mock_executor.batch.describe_jobs.assert_not_called()
+        assert not mock_executor.running
+        assert not mock_executor.get_event_buffer()

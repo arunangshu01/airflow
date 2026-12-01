@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import os
+from functools import cache
 from typing import cast
 
 from fastapi import FastAPI, HTTPException, Request, status
@@ -32,10 +33,11 @@ from jwt.exceptions import (
     InvalidSignatureError,
 )
 
+from airflow._shared.module_loading import import_string
 from airflow.api_fastapi.auth.tokens import JWTValidator, get_signing_key
+from airflow.api_fastapi.common.telemetry import NATIVE_TELEMETRY_DISABLED
 from airflow.configuration import conf
 from airflow.utils.docs import get_docs_url
-from airflow.utils.module_loading import import_string
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +68,7 @@ class JWTAuthStaticFiles(StaticFiles):
             payload = await signer.avalidated_claims(auth)
             token_filename = payload.get("filename")
             # Extract filename from url path
-            request_filename = request.url.path.lstrip("/log/")
+            request_filename = request.url.path.removeprefix("/log/")
             if token_filename is None:
                 logger.warning("The payload does not contain 'filename' key: %s.", payload)
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN)
@@ -139,7 +141,7 @@ def create_app():
         except Exception as e:
             raise ImportError(f"Unable to load {log_config_class} due to error: {e}")
 
-    fastapi_app = FastAPI()
+    fastapi_app = FastAPI(telemetry=NATIVE_TELEMETRY_DISABLED)
     fastapi_app.state.signer = JWTValidator(
         issuer=None,
         secret_key=get_signing_key("api", "secret_key"),
@@ -157,4 +159,7 @@ def create_app():
     return fastapi_app
 
 
-app = create_app()
+@cache
+def get_app() -> FastAPI:
+    """Create a cached FastAPI app instance."""
+    return create_app()

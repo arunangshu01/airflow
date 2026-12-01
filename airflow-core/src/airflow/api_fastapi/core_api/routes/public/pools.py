@@ -16,32 +16,35 @@
 # under the License.
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, cast
 
 from fastapi import Depends, HTTPException, Query, status
-from fastapi.exceptions import RequestValidationError
-from pydantic import ValidationError
 from sqlalchemy import delete, select
+from sqlalchemy.engine import CursorResult
 
 from airflow.api_fastapi.common.db.common import SessionDep, paginated_select
 from airflow.api_fastapi.common.parameters import (
     QueryLimit,
     QueryOffset,
     QueryPoolNamePatternSearch,
+    QueryPoolNamePrefixPatternSearch,
     SortParam,
 )
 from airflow.api_fastapi.common.router import AirflowRouter
 from airflow.api_fastapi.core_api.datamodels.common import BulkBody, BulkResponse
 from airflow.api_fastapi.core_api.datamodels.pools import (
-    BasePool,
     PoolBody,
     PoolCollectionResponse,
     PoolPatchBody,
     PoolResponse,
 )
 from airflow.api_fastapi.core_api.openapi.exceptions import create_openapi_http_exception_doc
-from airflow.api_fastapi.core_api.security import requires_access_pool
-from airflow.api_fastapi.core_api.services.public.pools import BulkPoolService
+from airflow.api_fastapi.core_api.security import (
+    ReadablePoolsFilterDep,
+    requires_access_pool,
+    requires_access_pool_bulk,
+)
+from airflow.api_fastapi.core_api.services.public.pools import BulkPoolService, update_orm_from_pydantic
 from airflow.api_fastapi.logging.decorators import action_logging
 from airflow.models.pool import Pool
 
@@ -67,9 +70,9 @@ def delete_pool(
     if pool_name == "default_pool":
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Default Pool can't be deleted")
 
-    affected_count = session.execute(delete(Pool).where(Pool.pool == pool_name)).rowcount
+    affected_count = cast("CursorResult", session.execute(delete(Pool).where(Pool.pool == pool_name)))
 
-    if affected_count == 0:
+    if affected_count.rowcount == 0:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"The Pool with name: `{pool_name}` was not found")
 
 
@@ -92,7 +95,6 @@ def get_pool(
 
 @pools_router.get(
     "",
-    responses=create_openapi_http_exception_doc([status.HTTP_404_NOT_FOUND]),
     dependencies=[Depends(requires_access_pool(method="GET"))],
 )
 def get_pools(
@@ -103,12 +105,14 @@ def get_pools(
         Depends(SortParam(["id", "pool"], Pool, to_replace={"name": "pool"}).dynamic_depends()),
     ],
     pool_name_pattern: QueryPoolNamePatternSearch,
+    pool_name_prefix_pattern: QueryPoolNamePrefixPatternSearch,
+    readable_pools_filter: ReadablePoolsFilterDep,
     session: SessionDep,
 ) -> PoolCollectionResponse:
     """Get all pools entries."""
     pools_select, total_entries = paginated_select(
         statement=select(Pool),
-        filters=[pool_name_pattern],
+        filters=[pool_name_pattern, pool_name_prefix_pattern, readable_pools_filter],
         order_by=order_by,
         offset=offset,
         limit=limit,
@@ -118,7 +122,7 @@ def get_pools(
     pools = session.scalars(pools_select)
 
     return PoolCollectionResponse(
-        pools=pools,
+        pools=[PoolResponse.model_validate(pool) for pool in pools],
         total_entries=total_entries,
     )
 
@@ -140,41 +144,22 @@ def patch_pool(
     update_mask: list[str] | None = Query(None),
 ) -> PoolResponse:
     """Update a Pool."""
-    if patch_body.name and patch_body.name != pool_name:
+    # Tested against None, not truthiness: a blank name is a mismatch like any other, and
+    # treating it as "no name supplied" let it fall through and rename the pool to "".
+    if patch_body.name is not None and patch_body.name != pool_name:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
             "Invalid body, pool name from request body doesn't match uri parameter",
         )
-    # Only slots and include_deferred can be modified in 'default_pool'
-    if pool_name == Pool.DEFAULT_POOL_NAME:
-        if update_mask and all(mask.strip() in {"slots", "include_deferred"} for mask in update_mask):
-            pass
-        else:
-            raise HTTPException(
-                status.HTTP_400_BAD_REQUEST,
-                "Only slots and included_deferred can be modified on Default Pool",
-            )
+
     pool = session.scalar(select(Pool).where(Pool.pool == pool_name).limit(1))
     if not pool:
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, detail=f"The Pool with name: `{pool_name}` was not found"
         )
 
-    fields_to_update = patch_body.model_fields_set
-    if update_mask:
-        fields_to_update = fields_to_update.intersection(update_mask)
-        data = patch_body.model_dump(include=fields_to_update, by_alias=True)
-    else:
-        data = patch_body.model_dump(include=fields_to_update, by_alias=True)
-        try:
-            BasePool.model_validate(data)
-        except ValidationError as e:
-            raise RequestValidationError(errors=e.errors())
-
-    for key, value in data.items():
-        setattr(pool, key, value)
-
-    return pool
+    updated_pool = update_orm_from_pydantic(pool, patch_body, update_mask)
+    return updated_pool
 
 
 @pools_router.post(
@@ -197,7 +182,7 @@ def post_pool(
 
 @pools_router.patch(
     "",
-    dependencies=[Depends(requires_access_pool(method="PUT")), Depends(action_logging())],
+    dependencies=[Depends(requires_access_pool_bulk()), Depends(action_logging())],
 )
 def bulk_pools(
     request: BulkBody[PoolBody],

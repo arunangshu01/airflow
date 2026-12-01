@@ -25,15 +25,13 @@ from unittest import mock
 import pendulum
 import pytest
 
-from airflow.models import DAG, TaskInstance
-from airflow.models.dagbag import DagBag
+from airflow.models import DagBag, TaskInstance
 from airflow.providers.standard.operators.empty import EmptyOperator
 from airflow.providers.standard.utils.sensor_helper import (
     _count_stmt,
     _get_count,
     _get_external_task_group_task_ids,
 )
-from airflow.utils import timezone
 from airflow.utils.state import DagRunState, TaskInstanceState
 from airflow.utils.types import DagRunType
 
@@ -42,13 +40,14 @@ from tests_common.test_utils.version_compat import AIRFLOW_V_3_0_PLUS
 
 try:
     from airflow.sdk.definitions.taskgroup import TaskGroup
-except ImportError:
-    # Fallback for Airflow < 3.1
+except ImportError:  # Fallback for Airflow < 3.1
     from airflow.utils.task_group import TaskGroup  # type: ignore[no-redef]
+from airflow.providers.common.compat.sdk import timezone
 
 if TYPE_CHECKING:
     from sqlalchemy.orm.session import Session
 
+    from airflow.serialization.definitions.dag import SerializedDAG
 
 TI = TaskInstance
 
@@ -82,7 +81,7 @@ class TestSensorHelper:
 
     @staticmethod
     def create_dag_run(
-        dag: DAG,
+        dag: SerializedDAG,
         *,
         task_states: Mapping[str, TaskInstanceState] | None = None,
         execution_date: datetime.datetime | None = None,
@@ -112,7 +111,7 @@ class TestSensorHelper:
                 ti = dag_run.get_task_instance(task_id)
                 if TYPE_CHECKING:
                     assert ti
-                ti.set_state(task_state, session)
+                ti.set_state(task_state, session=session)
             session.flush()
 
     @pytest.mark.parametrize(
@@ -160,6 +159,7 @@ class TestSensorHelper:
             },
         ],  # these can be any TaskInstanceState
     )
+    @pytest.mark.need_serialized_dag
     def test_count_stmt(self, dttm_to_task_state, dag_maker, session):
         with dag_maker(dag_id=self.DAG_ID, session=session) as dag:
             for task_id in self.TASK_ID_LIST:
@@ -191,6 +191,7 @@ class TestSensorHelper:
         allowed_state_count = len(allowed_task_instance_states)
         assert count == allowed_state_count
 
+    @pytest.mark.need_serialized_dag
     def test_get_external_task_group_task_ids(self, dag_maker, session):
         with dag_maker(dag_id=self.DAG_ID) as dag:
             with TaskGroup(group_id=self.TASK_GROUP_ID):
@@ -223,6 +224,7 @@ class TestSensorHelper:
             TaskInstanceState.FAILED.value,
         ],
     )
+    @pytest.mark.need_serialized_dag
     def test_get_count_with_different_states(self, state, dag_maker, session):
         with dag_maker(dag_id=self.DAG_ID) as dag:
             EmptyOperator(task_id=self.TASK_ID)
@@ -256,6 +258,7 @@ class TestSensorHelper:
             },
         ],  # these can be any TaskInstanceState
     )
+    @pytest.mark.need_serialized_dag
     def test_get_count_with_one_task(self, task_states, dag_maker, session):
         with dag_maker(dag_id=self.DAG_ID) as dag:
             EmptyOperator(task_id=self.TASK_ID)
@@ -311,6 +314,7 @@ class TestSensorHelper:
             },
         ],  # these can be any TaskInstanceState
     )
+    @pytest.mark.need_serialized_dag
     def test_get_count_with_multiple_tasks(self, dttm_to_task_state, dag_maker, session):
         with dag_maker(dag_id=self.DAG_ID) as dag:
             for task_id in self.TASK_ID_LIST:
@@ -374,6 +378,7 @@ class TestSensorHelper:
             },
         ],  # these can be any TaskInstanceState
     )
+    @pytest.mark.need_serialized_dag
     def test_get_count_with_task_group(self, dttm_to_subtask_state, dag_maker, session):
         with dag_maker(dag_id=self.DAG_ID, session=session) as dag:
             with TaskGroup(group_id=self.TASK_GROUP_ID):
@@ -410,7 +415,7 @@ class TestSensorHelper:
 
 
 @pytest.mark.parametrize(
-    "run_id_task_state_map, states, expected_count",
+    ("run_id_task_state_map", "states", "expected_count"),
     [
         pytest.param(
             {
@@ -444,6 +449,39 @@ class TestSensorHelper:
             ["failed"],
             0,
             id="single_runid_with_no_success",
+        ),
+        pytest.param(
+            {
+                "run_id_1": {"task_id_1": "success", "task_id_2": None},
+            },
+            ["success"],
+            0,
+            id="single_runid_with_single_none",
+        ),
+        pytest.param(
+            {
+                "run_id_1": {},
+            },
+            ["success"],
+            0,
+            id="single_runid_with_empty",
+        ),
+        pytest.param(
+            {
+                "run_id_1": {"task_id_1": None, "task_id_2": None},
+            },
+            ["success"],
+            0,
+            id="single_runid_with_all_none",
+        ),
+        pytest.param(
+            {
+                "run_id_1": {"task_id_1": "success", "task_id_2": "success"},
+                "run_id_2": {"task_id_1": None, "task_id_2": None},
+            },
+            ["success"],
+            1,
+            id="single_runid_with_all_none_success",
         ),
     ],
 )

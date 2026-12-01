@@ -17,7 +17,7 @@
 #
 # This is automatically generated stub for the `common.sql` provider
 #
-# This file is generated automatically by the `update-common-sql-api stubs` pre-commit
+# This file is generated automatically by the `update-common-sql-api stubs` prek hook
 # and the .pyi file represents part of the "public" API that the
 # `common.sql` provider exposes to other providers.
 #
@@ -28,8 +28,8 @@
 # You can read more in the README_API.md file
 #
 """
-Definition of the public interface for airflow.providers.common.sql.src.airflow.providers.common.sql.hooks.sql
-isort:skip_file
+Definition of the public interface for
+airflow.providers.common.sql.src.airflow.providers.common.sql.hooks.sql.
 """
 
 from collections.abc import Callable, Generator, Iterable, Mapping, MutableMapping, Sequence
@@ -55,7 +55,7 @@ def return_single_query_results(
     sql: str | Iterable[str], return_last: bool, split_statements: bool | None
 ): ...
 def fetch_all_handler(cursor) -> list[tuple] | None: ...
-def fetch_one_handler(cursor) -> list[tuple] | None: ...
+def fetch_one_handler(cursor) -> tuple | None: ...
 def resolve_dialects() -> MutableMapping[str, MutableMapping]: ...
 
 class ConnectorProtocol(Protocol):
@@ -95,8 +95,12 @@ class DbApiHook(BaseHook):
     @property
     def sqlalchemy_url(self) -> URL: ...
     def get_sqlalchemy_engine(self, engine_kwargs: Incomplete | None = None) -> Engine: ...
-    @property
+    @cached_property
     def inspector(self) -> Inspector: ...
+    def get_table_comment(self, table_name: str, schema: str | None = None) -> str | None: ...
+    def get_table_columns_with_comments(
+        self, table_name: str, schema: str | None = None
+    ) -> list[dict[str, str]]: ...
     @cached_property
     def dialect_name(self) -> str: ...
     @cached_property
@@ -104,12 +108,6 @@ class DbApiHook(BaseHook):
     @property
     def reserved_words(self) -> set[str]: ...
     def get_reserved_words(self, dialect_name: str) -> set[str]: ...
-    def get_pandas_df(
-        self, sql, parameters: list | tuple | Mapping[str, Any] | None = None, **kwargs
-    ) -> PandasDataFrame: ...
-    def get_pandas_df_by_chunks(
-        self, sql, parameters: list | tuple | Mapping[str, Any] | None = None, *, chunksize: int, **kwargs
-    ) -> Generator[PandasDataFrame, None, None]: ...
     def get_records(
         self, sql: str | list[str], parameters: Iterable | Mapping[str, Any] | None = None
     ) -> Any: ...
@@ -143,7 +141,7 @@ class DbApiHook(BaseHook):
         chunksize: int,
         df_type: Literal["pandas"] = "pandas",
         **kwargs,
-    ) -> Generator[PandasDataFrame, None, None]: ...
+    ) -> Generator[PandasDataFrame]: ...
     @overload
     def get_df_by_chunks(
         self,
@@ -153,7 +151,7 @@ class DbApiHook(BaseHook):
         chunksize: int,
         df_type: Literal["polars"],
         **kwargs,
-    ) -> Generator[PolarsDataFrame, None, None]: ...
+    ) -> Generator[PolarsDataFrame]: ...
     @staticmethod
     def strip_sql_string(sql: str) -> str: ...
     @staticmethod

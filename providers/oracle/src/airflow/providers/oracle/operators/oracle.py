@@ -23,11 +23,11 @@ from typing import TYPE_CHECKING
 
 import oracledb
 
+from airflow.providers.common.compat.sdk import BaseOperator
 from airflow.providers.oracle.hooks.oracle import OracleHook
-from airflow.providers.oracle.version_compat import BaseOperator
 
 if TYPE_CHECKING:
-    from airflow.providers.oracle.version_compat import Context
+    from airflow.providers.common.compat.sdk import Context
 
 
 class OracleStoredProcedureOperator(BaseOperator):
@@ -46,6 +46,7 @@ class OracleStoredProcedureOperator(BaseOperator):
     template_fields: Sequence[str] = (
         "parameters",
         "procedure",
+        "oracle_conn_id",
     )
     ui_color = "#ededed"
 

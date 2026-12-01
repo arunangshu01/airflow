@@ -25,9 +25,16 @@ import {
   useTaskInstanceServiceGetTaskInstancesKey,
   useDagRunServiceGetDagRunsKey,
   UseDagRunServiceGetDagRunKeyFn,
-  useHumanInTheLoopServiceGetHitlDetailsKey,
+  UseGanttServiceGetGanttDataKeyFn,
+  useTaskInstanceServiceGetHitlDetailsKey,
+  useTaskInstanceServiceGetMappedTaskInstanceKey,
 } from "openapi/queries";
-import { toaster } from "src/components/ui";
+
+import { toaster } from "src/system-components";
+
+import { createErrorToaster } from "src/utils";
+
+import { gridQueryKeys, tiPerAttemptQueryKeys } from "./gridViewQueryKeys";
 
 type DeleteTaskInstanceParams = {
   dagId: string;
@@ -47,12 +54,15 @@ export const useDeleteTaskInstance = ({
   const queryClient = useQueryClient();
   const { t: translate } = useTranslation(["common", "dags"]);
 
-  const onError = (error: Error) => {
-    toaster.create({
-      description: error.message,
-      title: translate("dags:runAndTaskActions.delete.error", { type: translate("taskInstance_one") }),
-      type: "error",
-    });
+  const onError = (error: unknown) => {
+    createErrorToaster(
+      error,
+      {
+        params: { type: translate("taskInstance_one") },
+        titleKey: "dags:runAndTaskActions.delete.error",
+      },
+      translate,
+    );
   };
 
   const onSuccess = async () => {
@@ -61,10 +71,16 @@ export const useDeleteTaskInstance = ({
       [useDagRunServiceGetDagRunsKey],
       [useTaskInstanceServiceGetTaskInstancesKey],
       [useTaskInstanceServiceGetTaskInstanceKey, { dagId, dagRunId, mapIndex, taskId }],
-      [useHumanInTheLoopServiceGetHitlDetailsKey],
+      [useTaskInstanceServiceGetHitlDetailsKey],
+      UseGanttServiceGetGanttDataKeyFn({ dagId, runId: dagRunId }),
+      [useTaskInstanceServiceGetMappedTaskInstanceKey],
+      ...tiPerAttemptQueryKeys,
     ];
 
-    await Promise.all(queryKeys.map((key) => queryClient.invalidateQueries({ queryKey: key })));
+    await Promise.all([
+      ...queryKeys.map((key) => queryClient.invalidateQueries({ queryKey: key })),
+      ...gridQueryKeys(dagId).map((key) => queryClient.invalidateQueries({ queryKey: key })),
+    ]);
 
     toaster.create({
       description: translate("dags:runAndTaskActions.delete.success.description", {

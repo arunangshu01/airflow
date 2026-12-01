@@ -16,48 +16,85 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { Box, Flex, GridItem, Heading, HStack, Spinner } from "@chakra-ui/react";
 import type { ReactNode } from "react";
+
+import { Box, Flex, Heading, HStack } from "@chakra-ui/react";
 import { useTranslation } from "react-i18next";
 
 import type { TaskInstanceState } from "openapi/requests/types.gen";
-import { Stat } from "src/components/Stat";
+
 import { StateBadge } from "src/components/StateBadge";
 
 type Props = {
   readonly actions?: ReactNode;
   readonly icon: ReactNode;
-  readonly isRefreshing?: boolean;
   readonly state?: TaskInstanceState | null;
-  readonly stats: Array<{ label: string; value: ReactNode | string }>;
+  readonly stats: Array<{ key?: string; label: string; value: ReactNode | string }>;
+  /** Status for the object in view, rendered beside its name. */
+  readonly statusBadge?: ReactNode;
   readonly subTitle?: ReactNode | string;
   readonly title: ReactNode | string;
+  readonly type: "asset" | "dag" | "dagBundle" | "dagRun" | "task" | "taskGroup" | "taskInstance" | "trigger";
 };
 
-export const HeaderCard = ({ actions, icon, isRefreshing, state, stats, subTitle, title }: Props) => {
+export const HeaderCard = ({ actions, icon, state, stats, statusBadge, subTitle, title, type }: Props) => {
   const { t: translate } = useTranslation();
 
   return (
-    <Box borderColor="border" borderRadius={8} borderWidth={1} ml={2} p={2}>
-      <Flex alignItems="center" flexWrap="wrap" justifyContent="space-between" mb={2}>
-        <Flex alignItems="center" flexWrap="wrap" gap={2}>
-          <Heading size="xl">{icon}</Heading>
-          <Heading size="lg">{title}</Heading>
-          <Heading size="lg">{subTitle}</Heading>
-          {state === undefined ? undefined : (
-            <StateBadge state={state}>{state ? translate(`common:states.${state}`) : undefined}</StateBadge>
-          )}
-          {isRefreshing ? <Spinner /> : <div />}
+    <Box bg="bg.muted" borderRadius="md" data-testid="header-card" flexShrink={0} overflow="hidden" px={3}>
+      <div>
+        <Flex alignItems="center" flexWrap="wrap" justifyContent="space-between" my={2}>
+          <Flex alignItems="center" flexWrap="wrap" gap={2}>
+            {icon === undefined ? null : (
+              <Box
+                alignItems="center"
+                bg="brand.muted"
+                borderRadius="full"
+                boxSize={10}
+                color="fg.muted"
+                display="flex"
+                fontSize="xl"
+                justifyContent="center"
+              >
+                {icon}
+              </Box>
+            )}
+            <div>
+              <Box color="fg.muted" fontSize="xs" fontWeight="normal" lineHeight="1">
+                {translate(`common:${type}_one`)}
+              </Box>
+              <Heading fontSize="md" fontWeight="medium" lineHeight="1" mt={1}>
+                {title}
+              </Heading>
+            </div>
+            {statusBadge}
+            {subTitle === undefined ? null : <Box fontSize="md">{subTitle}</Box>}
+            {state === undefined ? undefined : (
+              <StateBadge state={state}>{state ? translate(`common:states.${state}`) : undefined}</StateBadge>
+            )}
+          </Flex>
+          <HStack gap={1}>{actions}</HStack>
         </Flex>
-        <HStack gap={1}>{actions}</HStack>
-      </Flex>
-      <HStack alignItems="flex-start" flexWrap="wrap" gap={5} justifyContent="space-between" my={2}>
-        {stats.map(({ label, value }) => (
-          <GridItem key={label}>
-            <Stat label={label}>{value}</Stat>
-          </GridItem>
-        ))}
-      </HStack>
+
+        <HStack alignItems="flex-start" flexWrap="wrap" gap={6} my={3}>
+          {stats.map((stat) => (
+            <Box data-testid="stat" key={stat.key ?? stat.label}>
+              <Box
+                color="fg.muted"
+                fontSize="xs"
+                fontWeight="medium"
+                lineHeight="1"
+                textTransform="uppercase"
+              >
+                {stat.label}
+              </Box>
+              <Box fontSize="sm" mt={1}>
+                {stat.value}
+              </Box>
+            </Box>
+          ))}
+        </HStack>
+      </div>
     </Box>
   );
 };

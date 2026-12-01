@@ -29,7 +29,8 @@ import pytest
 
 from airflow._shared.timezones.timezone import datetime
 from airflow.configuration import conf
-from airflow.models import DagBag, TaskInstance
+from airflow.dag_processing.dagbag import DagBag
+from airflow.models import TaskInstance
 from airflow.utils.db import add_default_pool_if_not_exists
 from airflow.utils.state import State
 
@@ -57,9 +58,8 @@ def set_permissions(settings: dict[Path | str, int]):
     orig_permissions = []
     try:
         print(" Change file/directory permissions ".center(72, "+"))
-        for path, mode in settings.items():
-            if isinstance(path, str):
-                path = Path(path)
+        for raw_path, mode in settings.items():
+            path = Path(raw_path) if isinstance(raw_path, str) else raw_path
             if len(path.parts) <= 1:
                 raise SystemError(f"Unable to change permission for the root directory: {path}.")
 
@@ -167,7 +167,7 @@ class BaseImpersonationTest:
     @staticmethod
     def get_dagbag(dag_folder):
         """Get DagBag and print statistic into the log."""
-        dagbag = DagBag(dag_folder=dag_folder, include_examples=False)
+        dagbag = DagBag(dag_folder=dag_folder)
         logger.info("Loaded DAGs:")
         logger.info(dagbag.dagbag_report())
         return dagbag

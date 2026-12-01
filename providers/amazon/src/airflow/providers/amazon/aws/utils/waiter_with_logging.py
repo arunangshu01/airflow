@@ -25,10 +25,37 @@ from typing import TYPE_CHECKING, Any
 import jmespath
 from botocore.exceptions import NoCredentialsError, WaiterError
 
-from airflow.exceptions import AirflowException
+from airflow.providers.amazon.aws.exceptions import (
+    WaiterMaxAttemptsError,
+    WaiterNoCredentialsError,
+    WaiterTerminalFailure,
+)
+from airflow.providers.common.compat.sdk import AirflowException
 
 if TYPE_CHECKING:
     from botocore.waiter import Waiter
+
+# Standard throttling and transient error codes to retry on
+# https://docs.aws.amazon.com/general/latest/gr/api-retries.html
+# and https://github.com/boto/botocore/blob/develop/botocore/retryhandler.py
+RETRIABLE_ERROR_CODES = {
+    "ThrottlingException",
+    "Throttling",
+    "RequestLimitExceeded",
+    "ProvisionedThroughputExceededException",
+    "LimitExceededException",
+    "RequestThrottled",
+    "RequestThrottledException",
+    "TooManyRequestsException",
+    "ServerException",
+    "InternalServerError",
+    "InternalFailure",
+    "ServiceUnavailable",
+    "BadGateway",
+    "GatewayTimeout",
+    "RequestTimeout",
+    "RequestTimeoutException",
+}
 
 
 def wait(
@@ -65,35 +92,62 @@ def wait(
         status_args = ["Clusters[0].state", "Clusters[0].details"]
     """
     log = logging.getLogger(__name__)
-    for attempt in range(waiter_max_attempts):
-        if attempt:
+    first_attempt = True
+    attempt = 0
+    all_attempts_no_credentials = True
+    last_no_credentials_error: NoCredentialsError | None = None
+
+    while attempt < waiter_max_attempts:
+        if not first_attempt:
             time.sleep(waiter_delay)
+        first_attempt = False
         try:
             waiter.wait(**args, WaiterConfig={"MaxAttempts": 1})
 
         except NoCredentialsError as error:
+            last_no_credentials_error = error
             log.info(str(error))
 
         except WaiterError as error:
+            all_attempts_no_credentials = False
             error_reason = str(error)
             last_response = error.last_response
 
             if "terminal failure" in error_reason:
                 log.error("%s: %s", failure_message, _LazyStatusFormatter(status_args, last_response))
-                raise AirflowException(f"{failure_message}: {error}")
+                raise WaiterTerminalFailure(
+                    f"{failure_message}: {error}",
+                    last_response=last_response,
+                )
 
             if (
                 "An error occurred" in error_reason
                 and isinstance(last_response.get("Error"), dict)
                 and "Code" in last_response.get("Error")
             ):
-                raise AirflowException(f"{failure_message}: {error}")
+                error_code = last_response["Error"]["Code"]
+                if error_code not in RETRIABLE_ERROR_CODES:
+                    raise AirflowException(f"{failure_message}: {error}")
+
+                log.info(
+                    "Waiter encountered retriable error: %s. Retrying (attempt %d/%d)...",
+                    error_code,
+                    attempt + 1,
+                    waiter_max_attempts,
+                )
+                # Don't increment attempt counter for retriable errors; continue looping
+                continue
 
             log.info("%s: %s", status_message, _LazyStatusFormatter(status_args, last_response))
         else:
             break
+        attempt += 1
     else:
-        raise AirflowException("Waiter error: max attempts reached")
+        if all_attempts_no_credentials and last_no_credentials_error is not None:
+            raise WaiterNoCredentialsError(
+                f"Waiter error: max attempts reached due to missing credentials: {last_no_credentials_error}"
+            )
+        raise WaiterMaxAttemptsError("Waiter error: max attempts reached")
 
 
 async def async_wait(
@@ -104,7 +158,7 @@ async def async_wait(
     failure_message: str,
     status_message: str,
     status_args: list[str],
-):
+) -> None:
     """
     Use an async boto waiter to poll an AWS service for the specified state.
 
@@ -130,22 +184,31 @@ async def async_wait(
         status_args = ["Clusters[0].state", "Clusters[0].details"]
     """
     log = logging.getLogger(__name__)
-    for attempt in range(waiter_max_attempts):
-        if attempt:
+    first_attempt = True
+    attempt = 0
+    all_attempts_no_credentials = True
+    last_no_credentials_error: NoCredentialsError | None = None
+
+    while attempt < waiter_max_attempts:
+        if not first_attempt:
             await asyncio.sleep(waiter_delay)
+        first_attempt = False
         try:
             await waiter.wait(**args, WaiterConfig={"MaxAttempts": 1})
 
         except NoCredentialsError as error:
+            last_no_credentials_error = error
             log.info(str(error))
 
         except WaiterError as error:
+            all_attempts_no_credentials = False
             error_reason = str(error)
             last_response = error.last_response
 
             if "terminal failure" in error_reason:
-                raise AirflowException(
-                    f"{failure_message}: {_LazyStatusFormatter(status_args, last_response)}\n{error}"
+                raise WaiterTerminalFailure(
+                    f"{failure_message}: {_LazyStatusFormatter(status_args, last_response)}\n{error}",
+                    last_response=last_response,
                 )
 
             if (
@@ -153,13 +216,29 @@ async def async_wait(
                 and isinstance(last_response.get("Error"), dict)
                 and "Code" in last_response.get("Error")
             ):
-                raise AirflowException(f"{failure_message}\n{last_response}\n{error}")
+                error_code = last_response["Error"]["Code"]
+                if error_code not in RETRIABLE_ERROR_CODES:
+                    raise AirflowException(f"{failure_message}\n{last_response}\n{error}")
+
+                log.info(
+                    "Waiter encountered retriable error: %s. Retrying (attempt %d/%d)...",
+                    error_code,
+                    attempt + 1,
+                    waiter_max_attempts,
+                )
+                # Don't increment attempt counter for retriable errors; continue looping
+                continue
 
             log.info("%s: %s", status_message, _LazyStatusFormatter(status_args, last_response))
         else:
             break
+        attempt += 1
     else:
-        raise AirflowException("Waiter error: max attempts reached")
+        if all_attempts_no_credentials and last_no_credentials_error is not None:
+            raise WaiterNoCredentialsError(
+                f"Waiter error: max attempts reached due to missing credentials: {last_no_credentials_error}"
+            )
+        raise WaiterMaxAttemptsError("Waiter error: max attempts reached")
 
 
 class _LazyStatusFormatter:

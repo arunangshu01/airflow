@@ -16,37 +16,71 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+import { useState, useCallback } from "react";
+
 import { Field, VStack, Box, Text } from "@chakra-ui/react";
+import { useQuery } from "@tanstack/react-query";
 import { Select, type SingleValue } from "chakra-react-select";
-import React, { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 
-import { supportedLanguages } from "src/i18n/config";
+import { resolveExtraLanguages, supportedLanguages } from "src/i18n/config";
 
-const LanguageSelector: React.FC = () => {
+const builtinCodes = new Set<string>(supportedLanguages.map((lang) => lang.code));
+
+// The browser's own name for a plugin language code, falling back to the raw code.
+const getPluginLanguageName = (code: string): string => {
+  try {
+    return new Intl.DisplayNames([code], { type: "language" }).of(code) ?? code;
+  } catch {
+    return code;
+  }
+};
+
+const LanguageSelector = () => {
   const { i18n, t: translate } = useTranslation();
-  const options = useMemo(
-    () =>
-      supportedLanguages.map((lang) => ({
-        label: lang.name,
-        value: lang.code,
-      })),
-    [],
+  const [selectedLang, setSelectedLang] = useState(i18n.resolvedLanguage ?? i18n.language);
+
+  // Plugin-contributed languages, listed by the server, offered alongside the built-in ones.
+  const { data: pluginLanguages = [] } = useQuery({
+    queryFn: resolveExtraLanguages,
+    queryKey: ["uiPluginLanguages"],
+  });
+
+  const options = [
+    ...supportedLanguages.map((lang) => ({ label: lang.name, value: lang.code })),
+    ...pluginLanguages
+      .filter((code) => !builtinCodes.has(code))
+      .map((code) => ({ label: getPluginLanguageName(code), value: code })),
+  ];
+
+  const handleLanguageChange = useCallback(
+    (selectedOption: SingleValue<{ label: string; value: string }>) => {
+      if (selectedOption) {
+        void i18n.changeLanguage(selectedOption.value).then(() => {
+          setSelectedLang(selectedOption.value);
+        });
+      }
+    },
+    [i18n],
   );
 
-  const handleLanguageChange = (selectedOption: SingleValue<{ label: string; value: string }>) => {
-    if (selectedOption) {
-      void i18n.changeLanguage(selectedOption.value);
-    }
-  };
-
-  const currentLang = options.find((option) => option.value === i18n.language);
-  const langDir = i18n.dir(i18n.language);
+  const currentLang = options.find((option) => option.value === selectedLang);
+  const langDir = i18n.dir(selectedLang);
 
   return (
     <VStack align="stretch" gap={6}>
       <Field.Root>
         <Select<{ label: string; value: string }>
+          chakraStyles={{
+            clearIndicator: (provided) => ({
+              ...provided,
+              color: "fg.muted",
+            }),
+            control: (provided) => ({
+              ...provided,
+              colorPalette: "input",
+            }),
+          }}
           onChange={handleLanguageChange}
           options={options}
           placeholder={translate("selectLanguage")}
@@ -55,7 +89,7 @@ const LanguageSelector: React.FC = () => {
       </Field.Root>
       <Box borderRadius="md" boxShadow="sm" display="flex" flexDirection="column" gap={2} p={6}>
         <Text fontSize="lg" fontWeight="bold">
-          {currentLang?.label} ({i18n.language})
+          {currentLang?.label} ({selectedLang})
         </Text>
         <Text>{`${translate("direction")}: ${langDir.toUpperCase()}`}</Text>
       </Box>

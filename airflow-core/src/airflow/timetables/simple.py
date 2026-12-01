@@ -16,16 +16,46 @@
 # under the License.
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from contextlib import suppress
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, TypeAlias
+
+import attrs
+import structlog
 
 from airflow._shared.timezones import timezone
-from airflow.timetables.base import DagRunInfo, DataInterval, Timetable
+from airflow.configuration import conf
+from airflow.exceptions import AirflowTimetableInvalid, InvalidPartitionKeyError
+from airflow.partition_mappers.identity import IdentityMapper
+from airflow.serialization.definitions.assets import (
+    SerializedAsset,
+    SerializedAssetAlias,
+    SerializedAssetAll,
+    SerializedAssetBase,
+    SerializedAssetNameRef,
+    SerializedAssetUriRef,
+)
+from airflow.serialization.encoders import encode_asset_like, encode_partition_mapper
+from airflow.timetables.base import DagRunInfo, DataInterval, PartitionMapperInfo, Timetable
+
+try:
+    from airflow.sdk.definitions.asset import BaseAsset
+    from airflow.serialization.encoders import ensure_serialized_asset
+except ModuleNotFoundError:
+    BaseAsset: TypeAlias = SerializedAssetBase  # type: ignore[no-redef]
+
+    def ensure_serialized_asset(o):  # type: ignore[no-redef]
+        return o
+
+
+log = structlog.get_logger()
 
 if TYPE_CHECKING:
+    from collections.abc import Collection, Sequence
+
     from pendulum import DateTime
 
-    from airflow.sdk.definitions.asset import BaseAsset
+    from airflow.partition_mappers.base import PartitionMapper
     from airflow.timetables.base import TimeRestriction
     from airflow.utils.types import DagRunType
 
@@ -46,12 +76,14 @@ class _TrivialTimetable(Timetable):
 
         This is only for testing purposes and should not be relied on otherwise.
         """
-        if not isinstance(other, type(self)):
+        from airflow.serialization.encoders import coerce_to_core_timetable
+
+        if not isinstance(other := coerce_to_core_timetable(other), type(self)):
             return NotImplemented
         return True
 
-    def serialize(self) -> dict[str, Any]:
-        return {}
+    def __hash__(self):
+        return hash(self.__class__.__name__)
 
     def infer_manual_data_interval(self, *, run_after: DateTime) -> DataInterval:
         return DataInterval.exact(run_after)
@@ -64,7 +96,8 @@ class NullTimetable(_TrivialTimetable):
     This corresponds to ``schedule=None``.
     """
 
-    can_be_scheduled = False
+    can_be_scheduled = False  # TODO (GH-52141): Find a way to keep this and one in Core in sync.
+    partitioned_at_runtime = False
     description: str = "Never, external triggers only"
 
     @property
@@ -120,6 +153,7 @@ class ContinuousTimetable(_TrivialTimetable):
 
     description: str = "As frequently as possible, but only one run at a time."
 
+    # TODO (GH-52141): Find a way to keep this and one in Core in sync.
     active_runs_limit = 1  # Continuous DAGRuns should be constrained to one run at a time
 
     @property
@@ -132,14 +166,12 @@ class ContinuousTimetable(_TrivialTimetable):
         last_automated_data_interval: DataInterval | None,
         restriction: TimeRestriction,
     ) -> DagRunInfo | None:
-        if restriction.earliest is None:  # No start date, won't run.
-            return None
-
         current_time = timezone.coerce_datetime(timezone.utcnow())
+        start_date = restriction.earliest or current_time
 
         if last_automated_data_interval is not None:  # has already run once
             if last_automated_data_interval.end > current_time:  # start date is future
-                start = restriction.earliest
+                start = start_date
                 elapsed = last_automated_data_interval.end - last_automated_data_interval.start
 
                 end = start + elapsed.as_timedelta()
@@ -147,8 +179,8 @@ class ContinuousTimetable(_TrivialTimetable):
                 start = last_automated_data_interval.end
                 end = current_time
         else:  # first run
-            start = restriction.earliest
-            end = max(restriction.earliest, current_time)
+            start = start_date
+            end = max(start_date, current_time)
 
         if restriction.latest is not None and end > restriction.latest:
             return None
@@ -156,6 +188,43 @@ class ContinuousTimetable(_TrivialTimetable):
         return DagRunInfo.interval(start, end)
 
 
+class PartitionedAtRuntime(NullTimetable):
+    """
+    Timetable that never schedules anything; partition keys are set at runtime.
+
+    This corresponds to ``schedule=PartitionedAtRuntime()``.
+
+    A run's ``partition_key`` (run-level provenance) must be supplied at trigger
+    time — for example via the REST API's ``partition_key`` field. Partition keys
+    discovered at task runtime populate the emitted :class:`~airflow.sdk.AssetEvent`
+    records but do **not** back-fill ``DagRun.partition_key`` after the run has
+    been created.
+    """
+
+    description: str = "Never, partition key(s) set at runtime"
+    partitioned_at_runtime = True
+
+    @property
+    def summary(self) -> str:
+        return "PartitionedAtRuntime"
+
+
+def _coerce_asset_condition(
+    assets: Collection[SerializedAsset | BaseAsset] | SerializedAssetBase | BaseAsset,
+) -> SerializedAssetBase:
+    if isinstance(assets, SerializedAssetBase | BaseAsset):
+        return ensure_serialized_asset(assets)
+    return SerializedAssetAll([ensure_serialized_asset(asset) for asset in assets])
+
+
+def _get_default_batch_asset_events(timetable: AssetTriggeredTimetable) -> bool:
+    return (
+        conf.getboolean("scheduler", "batch_asset_events", fallback=False)
+        or timetable.get_batching_requirement() is not None
+    )
+
+
+@attrs.define(eq=False, repr=False, slots=False)
 class AssetTriggeredTimetable(_TrivialTimetable):
     """
     Timetable that never schedules anything.
@@ -165,26 +234,42 @@ class AssetTriggeredTimetable(_TrivialTimetable):
     :meta private:
     """
 
-    description: str = "Triggered by assets"
+    description = "Triggered by assets"
+    asset_triggered = True
 
-    def __init__(self, assets: BaseAsset) -> None:
-        super().__init__()
-        self.asset_condition = assets
+    asset_condition: SerializedAssetBase = attrs.field(alias="assets", converter=_coerce_asset_condition)
+    batch_asset_events: bool = attrs.field(
+        default=attrs.Factory(_get_default_batch_asset_events, takes_self=True), kw_only=True
+    )
 
     @classmethod
     def deserialize(cls, data: dict[str, Any]) -> Timetable:
-        from airflow.serialization.serialized_objects import decode_asset_condition
+        from airflow.serialization.decoders import decode_asset_like
 
-        return cls(decode_asset_condition(data["asset_condition"]))
+        return cls(
+            decode_asset_like(data["asset_condition"]),
+            batch_asset_events=data.get("batch_asset_events", True),
+        )
 
     @property
     def summary(self) -> str:
         return "Asset"
 
     def serialize(self) -> dict[str, Any]:
-        from airflow.serialization.serialized_objects import encode_asset_condition
+        return {
+            "asset_condition": encode_asset_like(self.asset_condition),
+            "batch_asset_events": self.batch_asset_events,
+        }
 
-        return {"asset_condition": encode_asset_condition(self.asset_condition)}
+    def get_batching_requirement(self) -> str | None:
+        """Return why this timetable cannot run without event batching, or ``None``."""
+        if self.asset_condition.requires_batching:
+            return "Asset AND conditions require batch_asset_events=True"
+        return None
+
+    def validate(self) -> None:
+        if not self.batch_asset_events and (reason := self.get_batching_requirement()):
+            raise AirflowTimetableInvalid(reason)
 
     def generate_run_id(
         self,
@@ -214,3 +299,174 @@ class AssetTriggeredTimetable(_TrivialTimetable):
         restriction: TimeRestriction,
     ) -> DagRunInfo | None:
         return None
+
+
+DEFAULT_PARTITION_MAPPER = IdentityMapper()
+
+
+@attrs.define(eq=False, repr=False, kw_only=True, slots=False)
+class PartitionedAssetTimetable(AssetTriggeredTimetable):
+    """Asset-driven timetable that listens for partitioned assets."""
+
+    partitioned = True
+
+    @property
+    def summary(self) -> str:
+        return "Partitioned Asset"
+
+    asset_condition: SerializedAssetBase = attrs.field(alias="assets", converter=_coerce_asset_condition)
+    partition_mapper_config: dict[SerializedAssetBase, PartitionMapper] = attrs.field(
+        factory=dict,
+        # Mypy's attrs plugin does not recognize converter factories.
+        converter=attrs.converters.default_if_none(factory=dict),  # type: ignore[misc]
+    )
+    default_partition_mapper: PartitionMapper = DEFAULT_PARTITION_MAPPER
+    batch_asset_events: bool = attrs.field(
+        default=attrs.Factory(_get_default_batch_asset_events, takes_self=True)
+    )
+    _name_to_partition_mapper: dict[str, PartitionMapper] = attrs.field(factory=dict, init=False)
+    _uri_to_partition_mapper: dict[str, PartitionMapper] = attrs.field(factory=dict, init=False)
+
+    def __attrs_post_init__(self) -> None:
+        self._build_name_uri_mapping()
+
+    def get_batching_requirement(self) -> str | None:
+        if any(
+            mapper.is_rollup
+            for mapper in (self.default_partition_mapper, *self.partition_mapper_config.values())
+        ):
+            return "Partition rollups require batch_asset_events=True"
+        return super().get_batching_requirement()
+
+    def _build_name_uri_mapping(self) -> None:
+        for base_asset, partition_mapper in self.partition_mapper_config.items():
+            for unique_key, _ in base_asset.iter_assets():
+                self._name_to_partition_mapper[unique_key.name] = partition_mapper
+                self._uri_to_partition_mapper[unique_key.uri] = partition_mapper
+
+            for s_asset_ref in base_asset.iter_asset_refs():
+                if isinstance(s_asset_ref, SerializedAssetNameRef):
+                    self._name_to_partition_mapper[s_asset_ref.name] = partition_mapper
+                elif isinstance(s_asset_ref, SerializedAssetUriRef):
+                    self._uri_to_partition_mapper[s_asset_ref.uri] = partition_mapper
+                else:
+                    raise ValueError(f"{type(s_asset_ref)} is not supported")
+
+            if isinstance(base_asset, SerializedAssetAlias):
+                log.warning("Partitioned Asset Alias is not supported.")
+
+    def get_partition_mapper(self, *, name: str = "", uri: str = "") -> PartitionMapper:
+        with suppress(KeyError):
+            if name:
+                return self._name_to_partition_mapper[name]
+
+            if uri:
+                return self._uri_to_partition_mapper[uri]
+
+        return self.default_partition_mapper
+
+    @property
+    def partition_mapper_info(self) -> list[PartitionMapperInfo]:
+        """
+        JSON-serializable snapshot of partition mapper attributes per asset.
+
+        One :class:`~airflow.timetables.base.PartitionMapperInfo` entry per asset
+        (or asset ref) reachable from ``asset_condition``. Each entry uses the
+        mapper resolved by :meth:`get_partition_mapper`, so assets covered only
+        by ``default_partition_mapper`` (no ``partition_mapper_config`` entry)
+        still appear with the default mapper's ``is_rollup`` value. The UI reads
+        this from the cached ``DagModel.partition_mapper_info`` instead of
+        deserializing the timetable on each request.
+
+        Asset aliases are intentionally skipped: ``SerializedAssetAlias.iter_assets``
+        yields nothing (resolution happens at event time, not at parse time),
+        and :meth:`_build_name_uri_mapping` already warns that aliases are
+        unsupported as ``partition_mapper_config`` keys. The cache therefore
+        matches the alias-unsupported policy enforced elsewhere in this class.
+        """
+        entries: list[PartitionMapperInfo] = []
+        for unique_key, _ in self.asset_condition.iter_assets():
+            mapper = self.get_partition_mapper(name=unique_key.name, uri=unique_key.uri)
+            entries.append(
+                PartitionMapperInfo(name=unique_key.name, uri=unique_key.uri, is_rollup=mapper.is_rollup)
+            )
+        for s_asset_ref in self.asset_condition.iter_asset_refs():
+            if isinstance(s_asset_ref, SerializedAssetNameRef):
+                mapper = self.get_partition_mapper(name=s_asset_ref.name)
+                entries.append(PartitionMapperInfo(name=s_asset_ref.name, is_rollup=mapper.is_rollup))
+            elif isinstance(s_asset_ref, SerializedAssetUriRef):
+                mapper = self.get_partition_mapper(uri=s_asset_ref.uri)
+                entries.append(PartitionMapperInfo(uri=s_asset_ref.uri, is_rollup=mapper.is_rollup))
+        return entries
+
+    def _decode_partition_date(self, partition_key: str) -> datetime | None:
+        """
+        Decode *partition_key* into the period-start datetime shared by all asset mappers.
+
+        Iterates every asset (and asset ref) reachable from the asset condition, asks
+        each mapper for the temporal anchor of *partition_key*, and returns it when all
+        temporal mappers agree. Returns ``None`` when no mapper is temporal or when the
+        mappers disagree — consistent with how the scheduler resolves ``partition_date``
+        for asset-triggered runs.
+        """
+        anchors: set[datetime] = set()
+        for unique_key, _ in self.asset_condition.iter_assets():
+            mapper = self.get_partition_mapper(name=unique_key.name, uri=unique_key.uri)
+            try:
+                anchor = mapper.to_partition_date(partition_key)
+            except ValueError as exc:
+                raise InvalidPartitionKeyError(
+                    f"Partition key {partition_key!r} is invalid for this timetable's mappers: {exc}"
+                ) from exc
+            if anchor is not None:
+                anchors.add(anchor)
+        for s_asset_ref in self.asset_condition.iter_asset_refs():
+            if isinstance(s_asset_ref, SerializedAssetNameRef):
+                mapper = self.get_partition_mapper(name=s_asset_ref.name)
+            elif isinstance(s_asset_ref, SerializedAssetUriRef):
+                mapper = self.get_partition_mapper(uri=s_asset_ref.uri)
+            else:
+                continue
+            try:
+                anchor = mapper.to_partition_date(partition_key)
+            except ValueError as exc:
+                raise InvalidPartitionKeyError(
+                    f"Partition key {partition_key!r} is invalid for this timetable's mappers: {exc}"
+                ) from exc
+            if anchor is not None:
+                anchors.add(anchor)
+        if len(anchors) == 1:
+            return anchors.pop()
+        return None
+
+    def serialize(self) -> dict[str, Any]:
+        from airflow.serialization.serialized_objects import encode_asset_like
+
+        return {
+            "asset_condition": encode_asset_like(self.asset_condition),
+            "batch_asset_events": self.batch_asset_events,
+            "partition_mapper_config": [
+                (encode_asset_like(asset), encode_partition_mapper(partition_mapper))
+                for asset, partition_mapper in self.partition_mapper_config.items()
+            ],
+            "default_partition_mapper": encode_partition_mapper(self.default_partition_mapper),
+        }
+
+    @classmethod
+    def deserialize(cls, data: dict[str, Any]) -> PartitionedAssetTimetable:
+        from airflow.serialization.decoders import decode_partition_mapper
+        from airflow.serialization.serialized_objects import decode_asset_like
+
+        default_partition_mapper_data = data["default_partition_mapper"]
+        partition_mapper_mappping_data = data["partition_mapper_config"]
+
+        timetable = cls(
+            assets=decode_asset_like(data["asset_condition"]),
+            batch_asset_events=data.get("batch_asset_events", True),
+            default_partition_mapper=decode_partition_mapper(default_partition_mapper_data),
+            partition_mapper_config={
+                decode_asset_like(ser_asest): decode_partition_mapper(ser_partition_mapper)
+                for ser_asest, ser_partition_mapper in partition_mapper_mappping_data
+            },
+        )
+        return timetable

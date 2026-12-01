@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -24,7 +25,7 @@ from airflow.providers.amazon.aws.hooks.chime import ChimeWebhookHook
 from airflow.providers.common.compat.notifier import BaseNotifier
 
 if TYPE_CHECKING:
-    from airflow.utils.context import Context
+    from airflow.sdk import Context
 
 
 class ChimeNotifier(BaseNotifier):
@@ -37,7 +38,10 @@ class ChimeNotifier(BaseNotifier):
 
     """
 
-    template_fields = ("message",)
+    template_fields: Sequence[str] = (
+        "message",
+        "chime_conn_id",
+    )
 
     def __init__(self, *, chime_conn_id: str, message: str = "This is the default chime notifier message"):
         super().__init__()

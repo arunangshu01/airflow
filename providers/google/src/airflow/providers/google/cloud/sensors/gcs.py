@@ -27,8 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 from google.cloud.storage.retry import DEFAULT_RETRY
 
-from airflow.configuration import conf
-from airflow.exceptions import AirflowException
+from airflow.providers.common.compat.sdk import AirflowException, BaseSensorOperator, conf, poke_mode_only
 from airflow.providers.google.cloud.hooks.gcs import GCSHook
 from airflow.providers.google.cloud.triggers.gcs import (
     GCSBlobTrigger,
@@ -36,18 +35,11 @@ from airflow.providers.google.cloud.triggers.gcs import (
     GCSPrefixBlobTrigger,
     GCSUploadSessionTrigger,
 )
-from airflow.providers.google.version_compat import AIRFLOW_V_3_0_PLUS
-
-if AIRFLOW_V_3_0_PLUS:
-    from airflow.sdk import BaseSensorOperator
-    from airflow.sdk.bases.sensor import poke_mode_only
-else:
-    from airflow.sensors.base import BaseSensorOperator, poke_mode_only  # type: ignore[no-redef]
 
 if TYPE_CHECKING:
     from google.api_core.retry import Retry
 
-    from airflow.utils.context import Context
+    from airflow.providers.common.compat.sdk import Context
 
 
 class GCSObjectExistenceSensor(BaseSensorOperator):
@@ -75,6 +67,7 @@ class GCSObjectExistenceSensor(BaseSensorOperator):
         "bucket",
         "object",
         "impersonation_chain",
+        "google_cloud_conn_id",
     )
     ui_color = "#f0eee4"
 
@@ -185,6 +178,7 @@ class GCSObjectUpdateSensor(BaseSensorOperator):
         "bucket",
         "object",
         "impersonation_chain",
+        "google_cloud_conn_id",
     )
     ui_color = "#f0eee4"
 
@@ -277,6 +271,7 @@ class GCSObjectsWithPrefixExistenceSensor(BaseSensorOperator):
         "bucket",
         "prefix",
         "impersonation_chain",
+        "google_cloud_conn_id",
     )
     ui_color = "#f0eee4"
 
@@ -384,6 +379,7 @@ class GCSUploadSessionCompleteSensor(BaseSensorOperator):
         "bucket",
         "prefix",
         "impersonation_chain",
+        "google_cloud_conn_id",
     )
     ui_color = "#f0eee4"
 

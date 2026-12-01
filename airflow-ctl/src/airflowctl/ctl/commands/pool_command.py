@@ -23,6 +23,8 @@ from json import JSONDecodeError
 from pathlib import Path
 
 import rich
+from pydantic import ValidationError
+from rich.markup import escape
 
 from airflowctl.api.client import NEW_API_CLIENT, Client, ClientKind, provide_api_client
 from airflowctl.api.datamodels.generated import (
@@ -31,6 +33,8 @@ from airflowctl.api.datamodels.generated import (
     BulkCreateActionPoolBody,
     PoolBody,
 )
+from airflowctl.ctl.console_formatting import AirflowConsole
+from airflowctl.ctl.utils.validation import split_validation_errors
 
 
 @provide_api_client(kind=ClientKind.CLI)
@@ -40,7 +44,7 @@ def import_(args, api_client: Client = NEW_API_CLIENT) -> None:
     if not filepath.exists():
         raise SystemExit(f"Missing pools file {args.file}")
 
-    success, errors = _import_helper(api_client, filepath)
+    success, errors = _import_helper(api_client, filepath, BulkActionOnExistence(args.action_on_existing_key))
     if errors:
         raise SystemExit(f"Failed to update pool(s): {errors}")
     rich.print(success)
@@ -67,6 +71,7 @@ def export(args, api_client: Client = NEW_API_CLIENT) -> None:
                 "scheduled_slots": pool.scheduled_slots,
                 "open_slots": pool.open_slots,
                 "deferred_slots": pool.deferred_slots,
+                "team_name": pool.team_name,
             }
             for pool in pools_response.pools
         ]
@@ -75,15 +80,33 @@ def export(args, api_client: Client = NEW_API_CLIENT) -> None:
             file_path = Path(args.file)
             with open(file_path, "w") as f:
                 json.dump(pools_list, f, indent=4, sort_keys=True)
-            rich.print(f"Exported {pools_response.total_entries} pool(s) to {args.file}")
+            rich.print(f"Exported {pools_response.total_entries} pool(s) to {escape(str(args.file))}")
         else:
-            # For non-json formats, print the pools directly to console
-            rich.print(pools_list)
+            AirflowConsole().print_as(data=pools_list, output=args.output)
     except Exception as e:
         raise SystemExit(f"Failed to export pools: {e}")
 
 
-def _import_helper(api_client: Client, filepath: Path):
+def _build_pool_body(pool_config: dict, filepath: Path) -> PoolBody:
+    """Build a ``PoolBody``, exiting with a readable message naming the pool if it is invalid."""
+    try:
+        return PoolBody(
+            name=pool_config["name"],
+            slots=pool_config["slots"],
+            description=pool_config.get("description", ""),
+            include_deferred=pool_config.get("include_deferred", False),
+            team_name=pool_config.get("team_name"),
+        )
+    except ValidationError as e:
+        missing, invalid = split_validation_errors(PoolBody, e, str)
+        messages = []
+        if missing:
+            messages.append(f"missing required field(s): {', '.join(missing)}")
+        messages.extend(invalid)
+        raise SystemExit(f"Invalid pool {pool_config['name']!r} in {filepath}: " + "; ".join(messages))
+
+
+def _import_helper(api_client: Client, filepath: Path, action_on_existence: BulkActionOnExistence):
     """Help import pools from the json file."""
     try:
         with open(filepath) as f:
@@ -99,21 +122,14 @@ def _import_helper(api_client: Client, filepath: Path):
         if not isinstance(pool_config, dict) or "name" not in pool_config or "slots" not in pool_config:
             raise SystemExit(f"Invalid pool configuration: {pool_config}")
 
-        pools_to_update.append(
-            PoolBody(
-                name=pool_config["name"],
-                slots=pool_config["slots"],
-                description=pool_config.get("description", ""),
-                include_deferred=pool_config.get("include_deferred", False),
-            )
-        )
+        pools_to_update.append(_build_pool_body(pool_config, filepath))
 
     bulk_body = BulkBodyPoolBody(
         actions=[
             BulkCreateActionPoolBody(
                 action="create",
                 entities=pools_to_update,
-                action_on_existence=BulkActionOnExistence.FAIL,
+                action_on_existence=action_on_existence,
             )
         ]
     )

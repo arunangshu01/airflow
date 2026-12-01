@@ -28,13 +28,12 @@ from collections.abc import Sequence
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
-from airflow.exceptions import AirflowException
 from airflow.providers.amazon.aws.hooks.s3 import S3Hook
 from airflow.providers.apache.hive.hooks.hive import HiveCliHook
-from airflow.providers.apache.hive.version_compat import BaseOperator
+from airflow.providers.common.compat.sdk import AirflowException, BaseOperator
 
 if TYPE_CHECKING:
-    from airflow.utils.context import Context
+    from airflow.providers.common.compat.sdk import Context
 
 
 class S3ToHiveOperator(BaseOperator):
@@ -91,7 +90,7 @@ class S3ToHiveOperator(BaseOperator):
     :param select_expression: S3 Select expression
     """
 
-    template_fields: Sequence[str] = ("s3_key", "partition", "hive_table")
+    template_fields: Sequence[str] = ("s3_key", "partition", "hive_table", "aws_conn_id", "hive_cli_conn_id")
     template_ext: Sequence[str] = ()
     ui_color = "#a0e08c"
 

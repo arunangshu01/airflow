@@ -18,14 +18,24 @@
 Quick Start
 -----------
 
-Airflow CTL is a command line tool that helps you manage your Airflow deployments.
+Let's first install ``airflowctl`` if you haven't already:
+
+From PyPI: :doc:`/installation/installing-from-pypi`
+
+From source: :doc:`/installation/installing-from-sources`
+
+airflowctl is a command line tool that helps you manage your Airflow deployments.
 It is designed to be easy to use and provides a simple interface for managing your Airflow environment.
 
-To get started, you can use the following command to create a new Airflow CTL environment:
+To get started, you can use the following command to create a new airflowctl environment:
 
 .. code-block:: bash
 
   airflowctl auth login --username <username> --password <password> --api-url <api_url> --env <env_name>
+
+To persist the environment, you can set ``AIRFLOW_CLI_ENVIRONMENT``.
+The environment variable should be the name of the environment you want to use.
+This will allow users to switch environments easily.
 
 OR
 
@@ -34,8 +44,20 @@ OR
   export AIRFLOW_CLI_TOKEN=<token>
   airflowctl auth login --api-url <api_url> --env <env_name>
 
-This command will create a new Airflow CTL environment with the specified username and password.
-You can then use the following command to start the Airflow CTL environment:
+OR, when the auth manager of the API server offers browser login (for example to sign in through SSO):
+
+.. code-block:: bash
+
+  airflowctl auth login --sso --api-url <api_url>
+
+This opens the login page of the API server in your browser and waits for the login to complete.
+The browser redirects back to airflowctl on ``127.0.0.1``, so it must run on the same machine.
+Pass ``--no-browser`` to only print the login URL, for example to open it in another browser.
+On a machine without a keyring, also pass ``--skip-keyring``: the token is printed instead of
+stored, and you can set ``AIRFLOW_CLI_TOKEN`` to it.
+
+Each of these commands creates a new airflowctl environment with the given credentials.
+You can then use the following command to start the airflowctl environment:
 
 .. code-block:: bash
 

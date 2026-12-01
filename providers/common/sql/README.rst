@@ -23,9 +23,8 @@
 
 Package ``apache-airflow-providers-common-sql``
 
-Release: ``1.27.5``
+Release: ``3.0.0``
 
-Release Date: ``|PypiReleaseDate|``
 
 `Common SQL Provider <https://en.wikipedia.org/wiki/SQL>`__
 
@@ -37,31 +36,32 @@ This is a provider package for ``common.sql`` provider. All classes for this pro
 are in ``airflow.providers.common.sql`` python package.
 
 You can find package information and changelog for the provider
-in the `documentation <https://airflow.apache.org/docs/apache-airflow-providers-common-sql/1.27.5/>`_.
+in the `documentation <https://airflow.apache.org/docs/apache-airflow-providers-common-sql/3.0.0/>`_.
 
 Installation
 ------------
 
-You can install this package on top of an existing Airflow 2 installation (see ``Requirements`` below
+You can install this package on top of an existing Airflow installation (see ``Requirements`` below
 for the minimum Airflow version supported) via
 ``pip install apache-airflow-providers-common-sql``
 
-The package supports the following python versions: 3.10,3.11,3.12,3.13
+The package supports the following python versions: 3.11,3.12,3.13,3.14
 
 Requirements
 ------------
 
-==================  ==================
-PIP package         Version required
-==================  ==================
-``apache-airflow``  ``>=2.10.0``
-``sqlparse``        ``>=0.5.1``
-``more-itertools``  ``>=9.0.0``
-``methodtools``     ``>=0.4.7``
-==================  ==================
+==========================================  ==================
+PIP package                                 Version required
+==========================================  ==================
+``apache-airflow``                          ``>=2.11.0``
+``apache-airflow-providers-common-compat``  ``>=1.23.0``
+``sqlparse``                                ``>=0.5.1``
+``more-itertools``                          ``>=9.0.0``
+``methodtools``                             ``>=0.4.7``
+==========================================  ==================
 
-Cross provider package dependencies
------------------------------------
+Optional cross provider package dependencies
+--------------------------------------------
 
 Those are dependencies that might be needed in order to use all the features of the package.
 You need to install the specified providers in order to use them.
@@ -70,14 +70,32 @@ You can install such cross-provider dependencies when installing from PyPI. For 
 
 .. code-block:: bash
 
-    pip install apache-airflow-providers-common-sql[openlineage]
+    pip install apache-airflow-providers-common-sql[amazon]
 
 
-==============================================================================================================  ===============
-Dependent package                                                                                               Extra
-==============================================================================================================  ===============
-`apache-airflow-providers-openlineage <https://airflow.apache.org/docs/apache-airflow-providers-openlineage>`_  ``openlineage``
-==============================================================================================================  ===============
+====================================================================================================================  ==================
+Dependent package                                                                                                     Extra
+====================================================================================================================  ==================
+`apache-airflow-providers-amazon <https://airflow.apache.org/docs/apache-airflow-providers-amazon>`_                  ``amazon``
+`apache-airflow-providers-apache-iceberg <https://airflow.apache.org/docs/apache-airflow-providers-apache-iceberg>`_  ``apache.iceberg``
+`apache-airflow-providers-openlineage <https://airflow.apache.org/docs/apache-airflow-providers-openlineage>`_        ``openlineage``
+====================================================================================================================  ==================
+
+Optional dependencies
+----------------------
+
+==================  =======================================================================================================================================================================
+Extra               Dependencies
+==================  =======================================================================================================================================================================
+``pandas``          ``pandas[sql-other]>=2.1.2; python_version <"3.13"``, ``pandas>=2.2.3; python_version >="3.13" and python_version <"3.14"``, ``pandas>=2.3.3; python_version >="3.14"``
+``openlineage``     ``apache-airflow-providers-openlineage``
+``polars``          ``polars>=1.26.0``
+``sqlalchemy``      ``sqlalchemy>=1.4.54,!=2.1.0``
+``amazon``          ``apache-airflow-providers-amazon``
+``datafusion``      ``datafusion>=50.0.0,<52.0.0``
+``pyiceberg-core``  ``pyiceberg-core>=0.8.0``
+``apache.iceberg``  ``apache-airflow-providers-apache-iceberg``
+==================  =======================================================================================================================================================================
 
 The changelog for the provider package can be found in the
-`changelog <https://airflow.apache.org/docs/apache-airflow-providers-common-sql/1.27.5/changelog.html>`_.
+`changelog <https://airflow.apache.org/docs/apache-airflow-providers-common-sql/3.0.0/changelog.html>`_.

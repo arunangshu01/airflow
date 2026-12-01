@@ -16,18 +16,14 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { useCallback } from "react";
-import { useHotkeys } from "react-hotkeys-hook";
+import { SHORTCUTS } from "src/context/keyboardShortcuts";
+import { useShortcut } from "src/hooks/useShortcut";
 
 import type { ArrowKey, NavigationDirection } from "./types";
 
-const ARROW_KEYS = ["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"] as const;
-const JUMP_KEYS = ["shift+ArrowDown", "shift+ArrowUp", "shift+ArrowLeft", "shift+ArrowRight"] as const;
-
 type Props = {
   enabled?: boolean;
-  onEscapePress?: () => void;
-  onNavigate: (direction: NavigationDirection, isJump?: boolean) => void;
+  onNavigate: (direction: NavigationDirection) => void;
   onToggleGroup?: () => void;
 };
 
@@ -46,32 +42,29 @@ const mapKeyToDirection = (key: ArrowKey): NavigationDirection => {
   }
 };
 
-export const useKeyboardNavigation = ({
-  enabled = true,
-  onEscapePress,
-  onNavigate,
-  onToggleGroup,
-}: Props) => {
-  const createKeyHandler = useCallback(
-    (isJump: boolean) => (event: KeyboardEvent) => {
-      const direction = mapKeyToDirection(event.key as ArrowKey);
+export const useKeyboardNavigation = ({ enabled = true, onNavigate, onToggleGroup }: Props) => {
+  const handleNormalKeyPress = (event: KeyboardEvent) => {
+    const direction = mapKeyToDirection(event.key as ArrowKey);
 
-      event.preventDefault();
-      event.stopPropagation();
+    event.preventDefault();
+    event.stopPropagation();
 
-      onNavigate(direction, isJump);
-    },
-    [onNavigate],
-  );
-
-  const handleNormalKeyPress = createKeyHandler(false);
-  const handleJumpKeyPress = createKeyHandler(true);
+    onNavigate(direction);
+  };
 
   const hotkeyOptions = { enabled, preventDefault: true };
 
-  useHotkeys(ARROW_KEYS.join(","), handleNormalKeyPress, hotkeyOptions, [onNavigate]);
-  useHotkeys(JUMP_KEYS.join(","), handleJumpKeyPress, hotkeyOptions, [onNavigate]);
+  useShortcut({
+    ...SHORTCUTS.navigation.navigateTasks,
+    callback: handleNormalKeyPress,
+    dependencies: [onNavigate],
+    options: hotkeyOptions,
+  });
 
-  useHotkeys("space", () => onToggleGroup?.(), hotkeyOptions, [onToggleGroup]);
-  useHotkeys("escape", () => onEscapePress?.(), hotkeyOptions, [onEscapePress]);
+  useShortcut({
+    ...SHORTCUTS.navigation.toggleTaskGroup,
+    callback: () => onToggleGroup?.(),
+    dependencies: [onToggleGroup],
+    options: hotkeyOptions,
+  });
 };

@@ -16,76 +16,106 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { Box, Flex, HStack, SimpleGrid, Link, Spinner } from "@chakra-ui/react";
+import { Box, Flex, Grid, GridItem, HStack, Text } from "@chakra-ui/react";
 import { useTranslation } from "react-i18next";
-import { Link as RouterLink } from "react-router-dom";
 
 import type { DAGWithLatestDagRunsResponse } from "openapi/requests/types.gen";
-import DeleteDagButton from "src/components/DagActions/DeleteDagButton";
-import { FavoriteDagButton } from "src/components/DagActions/FavoriteDagButton";
-import DagRunInfo from "src/components/DagRunInfo";
-import { Stat } from "src/components/Stat";
-import { TogglePause } from "src/components/TogglePause";
-import TriggerDAGButton from "src/components/TriggerDag/TriggerDAGButton";
-import { Tooltip } from "src/components/ui";
-import { isStatePending, useAutoRefresh } from "src/utils";
 
+import { RouterLink, Tooltip } from "src/system-components";
+
+import DagRunInfo from "src/components/DagRunInfo";
+import { DrainingBadge } from "src/components/DrainingBadge";
+import { Stat } from "src/components/Stat";
+import { TeamName } from "src/components/TeamName";
+
+import { useNearViewport } from "src/hooks/useNearViewport";
+import { useConfig } from "src/queries/useConfig";
+import type { RecentTasks } from "src/queries/useRecentTaskStateCounts";
+
+import { DagCardActions } from "./DagCardActions";
+import { DagRunStateCounts } from "./DagRunStateCounts";
 import { DagTags } from "./DagTags";
+import { useRevealedDagCards } from "./DagsListCountsContext";
 import { RecentRuns } from "./RecentRuns";
+import { RecentTaskStateCounts } from "./RecentTaskStateCounts";
 import { Schedule } from "./Schedule";
+import { RECENT_RUNS_WIDTH } from "./recentRunsLayout";
 
 type Props = {
   readonly dag: DAGWithLatestDagRunsResponse;
+  readonly recentTasks: RecentTasks;
+  readonly runStateCounts: Record<string, number> | undefined;
+  readonly runStateCountsLoading: boolean;
+  readonly stateCountLimit: number | undefined;
 };
 
-export const DagCard = ({ dag }: Props) => {
+export const DagCard = ({
+  dag,
+  recentTasks,
+  runStateCounts,
+  runStateCountsLoading,
+  stateCountLimit,
+}: Props) => {
   const { t: translate } = useTranslation(["common", "dag"]);
   const [latestRun] = dag.latest_dag_runs;
-
-  const refetchInterval = useAutoRefresh({ isPaused: dag.is_paused });
+  const multiTeamEnabled = Boolean(useConfig("multi_team"));
+  const infoColumns = multiTeamEnabled ? 4 : 3;
+  const revealedKeys = useRevealedDagCards();
+  const { isNearViewport, ref, showContent } = useNearViewport<HTMLDivElement>({
+    revealedKeys,
+    revealKey: dag.dag_id,
+  });
 
   return (
-    <Box borderColor="border.emphasized" borderRadius={8} borderWidth={1} overflow="hidden">
+    <Box
+      borderColor="border.emphasized"
+      borderRadius={8}
+      borderWidth={1}
+      data-testid="dag-card"
+      minHeight="140px"
+      onFocusCapture={showContent}
+      overflow="hidden"
+      ref={ref}
+    >
       <Flex alignItems="center" bg="bg.muted" justifyContent="space-between" px={3} py={1}>
         <HStack>
           <Tooltip content={dag.description} disabled={!Boolean(dag.description)}>
-            <Link asChild color="fg.info" fontWeight="bold">
-              <RouterLink to={`/dags/${dag.dag_id}`}>{dag.dag_display_name}</RouterLink>
-            </Link>
+            <RouterLink color="fg.info" data-testid="dag-id" fontWeight="bold" to={`/dags/${dag.dag_id}`}>
+              {dag.dag_display_name}
+            </RouterLink>
           </Tooltip>
           <DagTags tags={dag.tags} />
         </HStack>
-        <HStack>
-          <TogglePause
-            dagDisplayName={dag.dag_display_name}
-            dagId={dag.dag_id}
-            isPaused={dag.is_paused}
-            pr={2}
-          />
-          <TriggerDAGButton
-            dagDisplayName={dag.dag_display_name}
-            dagId={dag.dag_id}
-            isPaused={dag.is_paused}
-            withText={false}
-          />
-          <FavoriteDagButton dagId={dag.dag_id} withText={false} />
-          <DeleteDagButton dagDisplayName={dag.dag_display_name} dagId={dag.dag_id} withText={false} />
+        <HStack data-testid="dag-card-actions" gap={1} minHeight="32px">
+          {isNearViewport ? <DagCardActions dag={dag} /> : undefined}
         </HStack>
       </Flex>
-      <SimpleGrid columns={4} gap={1} height={20} px={3} py={1}>
-        <Stat label={translate("dagDetails.schedule")}>
-          <Schedule
-            assetExpression={dag.asset_expression}
-            dagId={dag.dag_id}
-            latestRunAfter={latestRun?.run_after}
-            timetableDescription={dag.timetable_description}
-            timetableSummary={dag.timetable_summary}
-          />
-        </Stat>
-        <Stat label={translate("dagDetails.latestRun")}>
-          {latestRun ? (
-            <Link asChild color="fg.info">
-              <RouterLink to={`/dags/${latestRun.dag_id}/runs/${latestRun.dag_run_id}`}>
+      <Grid
+        gap={1}
+        px={3}
+        py={2}
+        templateColumns={`repeat(${infoColumns}, 1fr) auto`}
+        templateRows="1fr auto"
+      >
+        <GridItem gridColumn={1} gridRow={1}>
+          <Stat data-testid="schedule" label={translate("dagDetails.schedule")}>
+            {isNearViewport ? (
+              <Schedule
+                assetExpression={dag.asset_expression}
+                dagId={dag.dag_id}
+                timetableDescription={dag.timetable_description}
+                timetablePartitioned={dag.timetable_partitioned}
+                timetableSummary={dag.timetable_summary}
+              />
+            ) : (
+              <Text fontSize="sm">{dag.timetable_summary}</Text>
+            )}
+          </Stat>
+        </GridItem>
+        <GridItem gridColumn={2} gridRow={1}>
+          <Stat data-testid="latest-run" label={translate("dagDetails.latestRun")}>
+            {latestRun ? (
+              <RouterLink to={`/dags/${latestRun.dag_id}/runs/${latestRun.run_id}`}>
                 <DagRunInfo
                   endDate={latestRun.end_date}
                   logicalDate={latestRun.logical_date}
@@ -93,21 +123,66 @@ export const DagCard = ({ dag }: Props) => {
                   startDate={latestRun.start_date}
                   state={latestRun.state}
                 />
-                {isStatePending(latestRun.state) && Boolean(refetchInterval) ? <Spinner /> : undefined}
               </RouterLink>
-            </Link>
-          ) : undefined}
-        </Stat>
-        <Stat label={translate("dagDetails.nextRun")}>
-          {Boolean(dag.next_dagrun_run_after) ? (
-            <DagRunInfo
-              logicalDate={dag.next_dagrun_logical_date}
-              runAfter={dag.next_dagrun_run_after as string}
-            />
-          ) : undefined}
-        </Stat>
-        <RecentRuns latestRuns={dag.latest_dag_runs} />
-      </SimpleGrid>
+            ) : undefined}
+          </Stat>
+        </GridItem>
+        <GridItem gridColumn={3} gridRow={1}>
+          <Stat data-testid="next-run" label={translate("dagDetails.nextRun")}>
+            {dag.is_paused ? undefined : dag.scheduling_state === "draining" ? (
+              <DrainingBadge dagId={dag.dag_id} />
+            ) : Boolean(dag.next_dagrun_run_after) ? (
+              <DagRunInfo
+                logicalDate={dag.next_dagrun_logical_date}
+                runAfter={dag.next_dagrun_run_after as string}
+              />
+            ) : undefined}
+          </Stat>
+        </GridItem>
+        {multiTeamEnabled ? (
+          <GridItem gridColumn={4} gridRow={1}>
+            <Stat label={translate("dagDetails.team")}>
+              <TeamName teamName={dag.team_name} />
+            </Stat>
+          </GridItem>
+        ) : undefined}
+        <GridItem
+          alignItems="flex-end"
+          display="flex"
+          gridColumn={infoColumns + 1}
+          gridRow="1 / 3"
+          justifyContent="flex-end"
+        >
+          <Box minHeight="65px" width={RECENT_RUNS_WIDTH}>
+            {isNearViewport ? <RecentRuns latestRuns={dag.latest_dag_runs} /> : undefined}
+          </Box>
+        </GridItem>
+        <GridItem alignSelf="start" gridColumn="1 / 3" gridRow={2}>
+          <Box minHeight="22px">
+            {isNearViewport ? (
+              <DagRunStateCounts
+                counts={runStateCounts}
+                dagId={dag.dag_id}
+                isLoading={runStateCountsLoading}
+                stateCountLimit={stateCountLimit}
+              />
+            ) : undefined}
+          </Box>
+        </GridItem>
+        {recentTasks.show ? (
+          <GridItem alignSelf="start" gridColumn={`3 / ${infoColumns + 1}`} gridRow={2}>
+            <Box minHeight="22px">
+              {isNearViewport ? (
+                <RecentTaskStateCounts
+                  dagId={dag.dag_id}
+                  entry={recentTasks.entriesByDag[dag.dag_id]}
+                  isLoading={recentTasks.isLoading}
+                />
+              ) : undefined}
+            </Box>
+          </GridItem>
+        ) : undefined}
+      </Grid>
     </Box>
   );
 };

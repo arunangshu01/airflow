@@ -17,19 +17,137 @@
 # under the License.
 from __future__ import annotations
 
+import functools
+import gc
+import warnings
 from datetime import timedelta
 
 import pendulum
 import pytest
 
 from airflow.providers.standard.operators.empty import EmptyOperator
-from airflow.sdk import dag, task, task_group
+from airflow.sdk import DAG, dag, task, task_group
 from airflow.sdk.definitions._internal.expandinput import (
     DictOfListsExpandInput,
     ListOfDictsExpandInput,
     MappedArgument,
 )
 from airflow.sdk.definitions.taskgroup import MappedTaskGroup
+
+
+class _CallableUntil:
+    """Class docstring that must not become the gate documentation."""
+
+    def __call__(self, *, loop):
+        return loop.index == 1
+
+
+def _threshold_until(*, loop, threshold):
+    """Function docstring that a partial must not expose."""
+    return loop.index >= threshold
+
+
+@pytest.mark.parametrize(
+    "until",
+    [
+        pytest.param(functools.partial(_threshold_until, threshold=1), id="partial"),
+        pytest.param(_CallableUntil(), id="callable-object"),
+    ],
+)
+def test_loop_gate_has_no_doc_md_for_non_function_until(until):
+    @task_group
+    def body():
+        EmptyOperator(task_id="terminal")
+
+    with DAG("callable_until_loop", schedule=None) as pipeline:
+        group = body.loop(max_iterations=3, until=until)
+
+    assert pipeline.get_task(group.gate_task_id).doc_md is None
+
+
+@pytest.mark.parametrize("mapped", [False, True])
+@pytest.mark.parametrize("conditional", [False, True])
+def test_loop_preserves_group_configuration_and_body_arguments(mapped, conditional):
+    @task
+    def terminal(value, *, loop):
+        return value + loop.index
+
+    @task_group
+    def body(value):
+        """Refine the input."""
+        if mapped:
+            return terminal.expand(value=[value, value + 1])
+        return terminal(value)
+
+    def converged(*, loop):
+        """Stop after the second iteration."""
+        return loop.index == 1
+
+    with DAG("public_loop", schedule=None) as pipeline:
+        start = EmptyOperator(task_id="start")
+        finish = EmptyOperator(task_id="finish")
+        group = (
+            body.override(group_id="refine")
+            .partial(value=2)
+            .loop(max_iterations=3, until=converged if conditional else None)
+        )
+        start >> group >> finish
+
+    gate = pipeline.get_task("refine.converged" if conditional else "refine.__loop_gate")
+    assert group.doc_md == "Refine the input."
+    assert gate.until is (converged if conditional else None)
+    assert gate.doc_md == ("Stop after the second iteration." if conditional else None)
+    assert gate.upstream_task_ids == {"refine.terminal"}
+    assert gate.downstream_task_ids == {"finish"}
+    result = pipeline.get_task("refine.terminal")
+    assert result.upstream_task_ids == {"start"}
+    if mapped:
+        assert result.op_kwargs_expand_input.value == {"value": [2, 3]}
+    else:
+        assert result.op_args == (2,)
+
+
+@pytest.mark.parametrize("max_iterations", [0, True])
+def test_loop_rejects_invalid_iteration_limit(max_iterations):
+    @task_group
+    def body():
+        EmptyOperator(task_id="terminal")
+
+    with DAG("invalid_public_loop", schedule=None):
+        with pytest.raises(ValueError, match="positive integer"):
+            body.loop(max_iterations=max_iterations)
+
+
+def test_loop_rejects_multiple_terminal_definitions():
+    @task_group
+    def body():
+        EmptyOperator(task_id="first")
+        EmptyOperator(task_id="second")
+
+    with DAG("ambiguous_public_loop", schedule=None):
+        with pytest.raises(ValueError, match="exactly one terminal"):
+            body.loop(max_iterations=2)
+
+
+@pytest.mark.parametrize("partial_first", [False, True])
+def test_loop_after_partial_and_override_in_either_order_does_not_warn(partial_first):
+    @task_group
+    def body(value):
+        EmptyOperator(task_id="terminal")
+
+    with DAG("ordered_public_loop", schedule=None) as pipeline:
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            if partial_first:
+                factory = body.partial(value=2).override(group_id="refine")
+            else:
+                factory = body.override(group_id="refine").partial(value=2)
+            factory.loop(max_iterations=2)
+            del factory
+            gc.collect()
+
+    assert pipeline.get_task("refine.terminal")
+    assert [str(warning.message) for warning in recorded if "never mapped" in str(warning.message)] == []
 
 
 def test_task_group_with_overridden_kwargs():
@@ -78,6 +196,25 @@ def test_tooltip_derived_from_function_docstring():
     _ = pipeline()
 
     assert _.task_group_dict["tg"].tooltip == "Function docstring."
+    assert _.task_group_dict["tg"].doc_md == "Function docstring."
+
+
+def test_doc_md_derived_from_function_docstring_does_not_resolve_markdown_file(tmp_path, monkeypatch):
+    """Test that docstrings ending with .md are not treated as markdown file paths."""
+    (tmp_path / "README.md").write_text("External file content.")
+    monkeypatch.chdir(tmp_path)
+
+    @dag(schedule=None, start_date=pendulum.datetime(2022, 1, 1))
+    def pipeline():
+        @task_group()
+        def tg():
+            """README.md"""
+
+        tg()
+
+    _ = pipeline()
+
+    assert _.task_group_dict["tg"].doc_md == "README.md"
 
 
 def test_tooltip_not_overridden_by_function_docstring():
@@ -97,6 +234,43 @@ def test_tooltip_not_overridden_by_function_docstring():
     _ = pipeline()
 
     assert _.task_group_dict["tg"].tooltip == "tooltip for the TaskGroup"
+
+
+def test_doc_md_not_overridden_by_function_docstring():
+    """Test that explicitly set TaskGroup markdown docs are not overwritten by the function docstring."""
+
+    @dag(schedule=None, start_date=pendulum.datetime(2022, 1, 1))
+    def pipeline():
+        @task_group(doc_md="TaskGroup docs.")
+        def tg():
+            """Function docstring."""
+
+        tg()
+
+    _ = pipeline()
+
+    assert _.task_group_dict["tg"].doc_md == "TaskGroup docs."
+
+
+def test_doc_md_file_resolved(tmp_path):
+    """Test that task_group reads markdown files supplied as doc_md."""
+    raw_content = """
+    ### External Markdown TaskGroup documentation
+    """
+
+    path = tmp_path / "testfile.md"
+    path.write_text(raw_content)
+
+    @dag(schedule=None, start_date=pendulum.datetime(2022, 1, 1))
+    def pipeline():
+        @task_group(doc_md=str(path))
+        def tg(): ...
+
+        tg()
+
+    _ = pipeline()
+
+    assert _.task_group_dict["tg"].doc_md == raw_content
 
 
 def test_partial_evolves_factory():
@@ -174,13 +348,11 @@ def test_expand_invalid_xcomarg_return_value():
 
         tg.partial(a=1).expand(b=t()["values"])
 
-    with pytest.raises(ValueError) as ctx:
+    with pytest.raises(
+        ValueError,
+        match=r"cannot map over XCom with custom key 'values' from <Task\(_PythonDecoratedOperator\): t>",
+    ):
         pipeline()
-
-    assert (
-        str(ctx.value)
-        == "cannot map over XCom with custom key 'values' from <Task(_PythonDecoratedOperator): t>"
-    )
 
 
 def test_expand_kwargs_no_wildcard():
@@ -235,13 +407,11 @@ def test_expand_kwargs_invalid_xcomarg_return_value():
 
         tg.partial(a=1).expand_kwargs(t()["values"])
 
-    with pytest.raises(ValueError) as ctx:
+    with pytest.raises(
+        ValueError,
+        match=r"cannot map over XCom with custom key 'values' from <Task\(_PythonDecoratedOperator\): t>",
+    ):
         pipeline()
-
-    assert (
-        str(ctx.value)
-        == "cannot map over XCom with custom key 'values' from <Task(_PythonDecoratedOperator): t>"
-    )
 
 
 def test_override_dag_default_args():

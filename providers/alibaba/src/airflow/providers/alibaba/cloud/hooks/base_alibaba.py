@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import Any, NamedTuple
 
-from airflow.providers.alibaba.version_compat import BaseHook
+from airflow.providers.common.compat.sdk import BaseHook
 
 
 class AccessKeyCredentials(NamedTuple):
@@ -71,11 +71,6 @@ class AlibabaBaseHook(BaseHook):
                 lazy_gettext("Access Key Secret"), widget=BS3PasswordFieldWidget()
             ),
         }
-
-    @classmethod
-    def get_ui_field_behaviour(cls) -> dict[str, Any]:
-        """Return custom field behaviour."""
-        return super().get_ui_field_behaviour()
 
     def _get_field(self, field_name: str, default: Any = None) -> Any:
         """Fetch a field from extras, and returns it."""

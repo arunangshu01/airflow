@@ -25,20 +25,18 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 from jinja2 import StrictUndefined
 
-from airflow.exceptions import AirflowException, TaskDeferred
 from airflow.models import DAG, DagRun, TaskInstance
-from airflow.models.serialized_dag import SerializedDagModel
 from airflow.providers.amazon.aws.operators.emr import EmrAddStepsOperator
 from airflow.providers.amazon.aws.triggers.emr import EmrAddStepsTrigger
-
-try:
-    from airflow.sdk import timezone
-except ImportError:
-    from airflow.utils import timezone  # type: ignore[attr-defined,no-redef]
+from airflow.providers.common.compat.sdk import AirflowException, TaskDeferred
 from airflow.utils.state import DagRunState
 from airflow.utils.types import DagRunType
 
+from tests_common.test_utils.compat import timezone
+from tests_common.test_utils.dag import sync_dag_to_db
+from tests_common.test_utils.taskinstance import create_task_instance, render_template_fields
 from tests_common.test_utils.version_compat import AIRFLOW_V_3_0_PLUS
+from unit.amazon.aws.utils.test_deferral import expect_deferral_warning
 from unit.amazon.aws.utils.test_template_fields import validate_template_fields
 
 DEFAULT_DATE = timezone.datetime(2017, 1, 1)
@@ -88,7 +86,7 @@ class TestEmrAddStepsOperator:
         assert op.aws_conn_id == "aws_default"
 
     @pytest.mark.parametrize(
-        "job_flow_id, job_flow_name",
+        ("job_flow_id", "job_flow_name"),
         [
             pytest.param("j-8989898989", "test_cluster", id="both-specified"),
             pytest.param(None, None, id="both-none"),
@@ -104,20 +102,24 @@ class TestEmrAddStepsOperator:
             )
 
     @pytest.mark.db_test
-    def test_render_template(self, session, clean_dags_and_dagruns):
+    def test_render_template(self, session, clean_dags_dagruns_and_dagbundles, testing_dag_bundle):
         if AIRFLOW_V_3_0_PLUS:
-            self.operator.dag.sync_to_db()
-            SerializedDagModel.write_dag(self.operator.dag, bundle_name="testing")
             from airflow.models.dag_version import DagVersion
 
+            sync_dag_to_db(self.operator.dag)
             dag_version = DagVersion.get_latest_version(self.operator.dag.dag_id)
-            ti = TaskInstance(task=self.operator, dag_version_id=dag_version.id)
             dag_run = DagRun(
                 dag_id=self.operator.dag.dag_id,
                 logical_date=DEFAULT_DATE,
                 run_id="test",
                 run_type=DagRunType.MANUAL,
                 state=DagRunState.RUNNING,
+                run_after=timezone.utcnow(),
+            )
+            ti = create_task_instance(
+                task=self.operator,
+                run_id=dag_run.run_id,
+                dag_version_id=dag_version.id,
             )
         else:
             dag_run = DagRun(
@@ -129,9 +131,7 @@ class TestEmrAddStepsOperator:
             )
             ti = TaskInstance(task=self.operator)
         ti.dag_run = dag_run
-        session.add(ti)
-        session.commit()
-        ti.render_templates()
+        render_template_fields(ti, self.operator)
 
         expected_args = [
             {
@@ -151,7 +151,9 @@ class TestEmrAddStepsOperator:
         assert self.operator.steps == expected_args
 
     @pytest.mark.db_test
-    def test_render_template_from_file(self, mocked_hook_client, session, clean_dags_and_dagruns):
+    def test_render_template_from_file(
+        self, mocked_hook_client, session, clean_dags_dagruns_and_dagbundles, testing_dag_bundle
+    ):
         dag = DAG(
             dag_id="test_file",
             schedule=None,
@@ -179,19 +181,19 @@ class TestEmrAddStepsOperator:
             do_xcom_push=False,
         )
         if AIRFLOW_V_3_0_PLUS:
-            dag.sync_to_db()
-            SerializedDagModel.write_dag(dag, bundle_name="testing")
             from airflow.models.dag_version import DagVersion
 
+            sync_dag_to_db(dag)
             dag_version = DagVersion.get_latest_version(dag.dag_id)
-            ti = TaskInstance(task=test_task, dag_version_id=dag_version.id)
             dag_run = DagRun(
                 dag_id=dag.dag_id,
                 logical_date=timezone.utcnow(),
                 run_id="test",
                 run_type=DagRunType.MANUAL,
                 state=DagRunState.RUNNING,
+                run_after=timezone.utcnow(),
             )
+            ti = create_task_instance(task=test_task, run_id=dag_run.run_id, dag_version_id=dag_version.id)
         else:
             dag_run = DagRun(
                 dag_id=dag.dag_id,
@@ -202,9 +204,7 @@ class TestEmrAddStepsOperator:
             )
             ti = TaskInstance(task=test_task)
         ti.dag_run = dag_run
-        session.add(ti)
-        session.commit()
-        ti.render_templates()
+        render_template_fields(ti, test_task)
 
         assert json.loads(test_task.steps) == file_steps
 
@@ -283,38 +283,42 @@ class TestEmrAddStepsOperator:
             execution_role_arn=None,
         )
 
-    def test_wait_for_completion_false_with_deferrable(self):
-        job_flow_id = "j-8989898989"
-        operator = EmrAddStepsOperator(
-            task_id="test_task",
-            job_flow_id=job_flow_id,
-            aws_conn_id="aws_default",
-            dag=DAG("test_dag_id", schedule=None, default_args=self.args),
-            wait_for_completion=True,
-            deferrable=True,
-        )
-
-        assert operator.wait_for_completion is False
-
+    @pytest.mark.parametrize(
+        ("wait_for_completion", "deferrable"),
+        [
+            pytest.param(False, False, id="no_wait"),
+            pytest.param(True, False, id="wait"),
+            pytest.param(True, True, id="defer"),
+            pytest.param(False, True, id="defer_overrides_no_wait"),
+        ],
+    )
     @patch("airflow.providers.amazon.aws.operators.emr.get_log_uri")
     @patch("airflow.providers.amazon.aws.hooks.emr.EmrHook.add_job_flow_steps")
-    def test_emr_add_steps_deferrable(self, mock_add_job_flow_steps, mock_get_log_uri):
-        mock_add_job_flow_steps.return_value = "test_step_id"
+    def test_emr_add_steps_wait_combinations(
+        self, mock_add_job_flow_steps, mock_get_log_uri, wait_for_completion, deferrable
+    ):
+        mock_add_job_flow_steps.return_value = ["test_step_id"]
         mock_get_log_uri.return_value = "test/log/uri"
-        job_flow_id = "j-8989898989"
         operator = EmrAddStepsOperator(
             task_id="test_task",
-            job_flow_id=job_flow_id,
+            job_flow_id="j-8989898989",
             aws_conn_id="aws_default",
             dag=DAG("test_dag_id", schedule=None, default_args=self.args),
-            wait_for_completion=True,
-            deferrable=True,
+            wait_for_completion=wait_for_completion,
+            deferrable=deferrable,
         )
+        assert operator.wait_for_completion is wait_for_completion
 
-        with pytest.raises(TaskDeferred) as exc:
-            operator.execute(MagicMock())
+        with expect_deferral_warning(deferrable=deferrable, wait_for_completion=wait_for_completion):
+            if deferrable:
+                with pytest.raises(TaskDeferred) as exc:
+                    operator.execute(MagicMock())
+                assert isinstance(exc.value.trigger, EmrAddStepsTrigger)
+            else:
+                operator.execute(MagicMock())
 
-        assert isinstance(exc.value.trigger, EmrAddStepsTrigger), "Trigger is not a EmrAddStepsTrigger"
+        hook_waits = mock_add_job_flow_steps.call_args.kwargs["wait_for_completion"]
+        assert hook_waits is (wait_for_completion and not deferrable)
 
     def test_template_fields(self):
         op = EmrAddStepsOperator(
@@ -324,3 +328,140 @@ class TestEmrAddStepsOperator:
             steps=self._config,
         )
         validate_template_fields(op)
+
+    @patch(
+        "airflow.providers.amazon.aws.operators.emr.inject_parent_job_information_into_spark_properties",
+        autospec=True,
+    )
+    def test_inject_openlineage_parent_job_information(self, mock_inject, mocked_hook_client):
+        mock_inject.return_value = {
+            "spark.openlineage.parentRunId": "parent-run-id",
+            "spark.openlineage.parentJobName": "test_dag_id.test_task",
+        }
+        mocked_hook_client.add_job_flow_steps.return_value = ADD_STEPS_SUCCESS_RETURN
+        steps = [
+            {
+                "Name": "spark-submit",
+                "HadoopJarStep": {
+                    "Jar": "command-runner.jar",
+                    "Args": ["spark-submit", "--deploy-mode", "cluster", "s3://bucket/job.py"],
+                },
+            },
+            {
+                "Name": "run-example",
+                "HadoopJarStep": {
+                    "Jar": "command-runner.jar",
+                    "Args": ["/usr/lib/spark/bin/run-example", "SparkPi", "10"],
+                },
+            },
+            {
+                "Name": "existing-parent-information",
+                "HadoopJarStep": {
+                    "Jar": "command-runner.jar",
+                    "Args": [
+                        "spark-submit",
+                        "--conf",
+                        "spark.openlineage.parentRunId=existing-run-id",
+                        "s3://bucket/job.py",
+                    ],
+                },
+            },
+            {
+                "Name": "non-spark",
+                "HadoopJarStep": {
+                    "Jar": "command-runner.jar",
+                    "Args": ["bash", "-c", "echo done"],
+                },
+            },
+            {
+                "Name": "custom-jar",
+                "HadoopJarStep": {
+                    "Jar": "s3://bucket/job.jar",
+                    "Args": ["spark-submit", "application-argument"],
+                },
+            },
+            {
+                "Name": "no-arguments",
+                "HadoopJarStep": {"Jar": "command-runner.jar"},
+            },
+        ]
+        context = MagicMock(spec=dict)
+        operator = EmrAddStepsOperator(
+            task_id="test_task",
+            job_flow_id="j-8989898989",
+            aws_conn_id="aws_default",
+            steps=steps,
+            openlineage_inject_parent_job_info=True,
+            dag=DAG("test_dag_id", schedule=None, default_args=self.args),
+        )
+
+        operator.execute(context)
+
+        submitted_steps = mocked_hook_client.add_job_flow_steps.call_args.kwargs["Steps"]
+        assert submitted_steps[0]["HadoopJarStep"]["Args"] == [
+            "spark-submit",
+            "--conf",
+            "spark.openlineage.parentRunId=parent-run-id",
+            "--conf",
+            "spark.openlineage.parentJobName=test_dag_id.test_task",
+            "--deploy-mode",
+            "cluster",
+            "s3://bucket/job.py",
+        ]
+        assert submitted_steps[1]["HadoopJarStep"]["Args"] == [
+            "/usr/lib/spark/bin/run-example",
+            "--conf",
+            "spark.openlineage.parentRunId=parent-run-id",
+            "--conf",
+            "spark.openlineage.parentJobName=test_dag_id.test_task",
+            "SparkPi",
+            "10",
+        ]
+        assert submitted_steps[2:] == steps[2:]
+        assert operator.steps == steps
+        mock_inject.assert_called_once_with({}, context)
+
+    @pytest.mark.parametrize(
+        ("enabled", "parent_job_information", "expected_call_count"),
+        [
+            pytest.param(False, {"spark.openlineage.parentRunId": "parent-run-id"}, 0, id="disabled"),
+            pytest.param(True, {}, 1, id="no-parent-information"),
+        ],
+    )
+    @patch(
+        "airflow.providers.amazon.aws.operators.emr.inject_parent_job_information_into_spark_properties",
+        autospec=True,
+    )
+    def test_does_not_inject_openlineage_parent_job_information(
+        self,
+        mock_inject,
+        enabled,
+        parent_job_information,
+        expected_call_count,
+        mocked_hook_client,
+    ):
+        mock_inject.return_value = parent_job_information
+        mocked_hook_client.add_job_flow_steps.return_value = ADD_STEPS_SUCCESS_RETURN
+        steps = [
+            {
+                "Name": "spark-submit",
+                "HadoopJarStep": {
+                    "Jar": "command-runner.jar",
+                    "Args": ["spark-submit", "s3://bucket/job.py"],
+                },
+            }
+        ]
+        operator = EmrAddStepsOperator(
+            task_id="test_task",
+            job_flow_id="j-8989898989",
+            aws_conn_id="aws_default",
+            steps=steps,
+            openlineage_inject_parent_job_info=enabled,
+            dag=DAG("test_dag_id", schedule=None, default_args=self.args),
+        )
+
+        operator.execute(MagicMock(spec=dict))
+
+        submitted_steps = mocked_hook_client.add_job_flow_steps.call_args.kwargs["Steps"]
+        assert submitted_steps == steps
+        assert mock_inject.call_count == expected_call_count

@@ -19,8 +19,10 @@ What is Airflow®?
 =========================================
 
 `Apache Airflow® <https://github.com/apache/airflow>`_ is an open-source platform for developing, scheduling,
-and monitoring batch-oriented workflows. Airflow's extensible Python framework enables you to build workflows
-connecting with virtually any technology. A web-based UI helps you visualize, manage, and debug your workflows.
+and monitoring workflows, such as traditional time based or event-triggered batch-oriented data pipelines, machine learning, model training,
+and agentic or LLM-based workloads. Airflow's extensible Python framework enables you to build workflows
+connecting with virtually any technology, with a growing set of providers for orchestrating AI and agentic
+tools alongside the rest of your pipeline. A web-based UI helps you visualize, manage, and debug your workflows.
 You can run Airflow in a variety of configurations — from a single process on your laptop to a distributed system
 capable of handling massive workloads.
 
@@ -28,7 +30,7 @@ Workflows as code
 =========================================
 Airflow workflows are defined entirely in Python. This "workflows as code" approach brings several advantages:
 
-- **Dynamic**: Pipelines are defined in code, enabling dynamic dag generation and parameterization.
+- **Dynamic**: Pipelines are defined in code, enabling dynamic Dag generation and parameterization.
 - **Extensible**: The Airflow framework includes a wide range of built-in operators and can be extended to fit your needs.
 - **Flexible**: Airflow leverages the `Jinja <https://jinja.palletsprojects.com>`_ templating engine, allowing rich customizations.
 
@@ -48,7 +50,7 @@ Dags
     :start-after: .. dag-definition-start
     :end-before: .. dag-definition-end
 
-Let's look at a code snippet that defines a simple dag:
+Let's look at a code snippet that defines a simple Dag:
 
 .. code-block:: python
 
@@ -57,47 +59,53 @@ Let's look at a code snippet that defines a simple dag:
     from airflow.sdk import DAG, task
     from airflow.providers.standard.operators.bash import BashOperator
 
-    # A DAG represents a workflow, a collection of tasks
-    with DAG(dag_id="demo", start_date=datetime(2022, 1, 1), schedule="0 0 * * *") as dag:
-        # Tasks are represented as operators
+    # A Dag represents a workflow, a collection of tasks
+    with DAG(dag_id="demo", start_date=datetime(2022, 1, 1), schedule="0 0 * * *"):
+        # Tasks can be defined by instantiating operators
         hello = BashOperator(task_id="hello", bash_command="echo hello")
 
-        @task()
+        # Tasks can be also defined with decorators (Airflow Taskflow syntax)
+        @task.bash
         def airflow():
-            print("airflow")
+            return "echo airflow"
+
+        @task
+        def world():
+            print("world")
 
         # Set dependencies between tasks
-        hello >> airflow()
+        hello >> airflow() >> world()
 
 
 Here you see:
 
-- A dag named ``"demo"``, scheduled to run daily starting on January 1st, 2022. A dag is how Airflow represents a workflow.
-- Two tasks: One using a ``BashOperator`` to run a shell script, and another using the ``@task`` decorator to define a Python function.
+- A Dag named ``"demo"``, scheduled to run daily starting on January 1st, 2022. A Dag is how Airflow represents a workflow.
+- Two Bash tasks: to run a shell script, one using a ``BashOperator`` and another using the ``@task.bash`` decorator.
+- One Python task: to run a Python function using the ``@task`` decorator.
 - The ``>>`` operator defines a dependency between the two tasks and controls execution order.
 
-Airflow parses the script, schedules the tasks, and executes them in the defined order. The status of the ``"demo"`` dag
+Airflow parses the script, schedules the tasks, and executes them in the defined order. The status of the ``"demo"`` Dag
 is displayed in the web interface:
 
-.. image:: /img/ui-dark/demo_graph_and_code_view.png
-  :alt: Demo dag in the Graph View, showing the status of one dag run along with dag code.
+.. image:: /img/ui-light/demo_graph_and_code_view.png
+    :alt: Demo Dag in the Graph View, showing the status of one Dag run along with Dag code.
 
 |
 
 This example uses a simple Bash command and Python function, but Airflow tasks can run virtually any code. You might use
-tasks to run a Spark job, move files between storage buckets, or send a notification email. Here's what that same dag looks
+tasks to run a Spark job, move files between storage buckets, or send a notification email. Here's what that same Dag looks
 like over time, with multiple runs:
 
-.. image:: /img/ui-dark/demo_grid_view_with_task_logs.png
-  :alt: Demo dag in the Grid View, showing the status of all dag runs, as well as logs for a task instance
+.. image:: /img/ui-light/demo_grid_view_with_task_logs.png
+    :alt: Demo Dag in the Grid View, showing the status of all Dag runs, as well as logs for a task instance
 
 |
 
-Each column in the grid represents a single dag run. While the graph and grid views are most commonly used, Airflow provides
-several other views to help you monitor and troubleshoot workflows — such as the ``DAG Overview`` view:
+Each column in the grid represents a single Dag run. While the graph and grid views are most commonly used, Airflow provides
+several other views to help you monitor and troubleshoot workflows — such as the ``Dag Overview`` view:
 
-.. image:: /img/ui-dark/demo_dag_overview_with_failed_tasks.png
-  :alt: Overview of a complex dag in the Grid View, showing the status of all dag runs, as well as quick links to recently failed task logs
+.. image:: /img/ui-light/demo_complex_dag_overview_with_failed_tasks.png
+    :alt: Overview of a complex Dag in the Grid View, showing the status of all Dag runs, as well as quick links to recently failed task logs
 
 |
 
@@ -110,7 +118,7 @@ Why Airflow®?
 Airflow is a platform for orchestrating batch workflows. It offers a flexible framework with a wide range of built-in operators
 and makes it easy to integrate with new technologies.
 
-If your workflows have a clear start and end and run on a schedule, they're a great fit for Airflow dags.
+If your workflows have a clear start and end and run on a schedule, they're a great fit for Airflow Dags.
 
 If you prefer coding over clicking, Airflow is built for you. Defining workflows as Python code provides several key benefits:
 
@@ -120,7 +128,7 @@ If you prefer coding over clicking, Airflow is built for you. Defining workflows
 - **Extensibility**: Customize workflows using a large ecosystem of existing components — or build your own.
 
 Airflow's rich scheduling and execution semantics make it easy to define complex, recurring pipelines. From the web interface,
-you can manually trigger dags, inspect logs, and monitor task status. You can also backfill dag runs to process historical
+you can manually trigger Dags, inspect logs, and monitor task status. You can also backfill Dag runs to process historical
 data, or rerun only failed tasks to minimize cost and time.
 
 The Airflow platform is highly customizable. With the :doc:`public-airflow-interface` you can extend and adapt nearly
@@ -132,10 +140,6 @@ others via the `community <https://airflow.apache.org/community>`_, `Slack <http
 
 Why not Airflow®?
 =================
-
-Airflow® is designed for finite, batch-oriented workflows. While you can trigger dags using the CLI or REST API, Airflow is not
-intended for continuously running, event-driven, or streaming workloads. That said, Airflow often complements streaming systems like Apache Kafka.
-Kafka handles real-time ingestion, writing data to storage. Airflow can then periodically pick up that data and process it in batch.
 
 If you prefer clicking over coding, Airflow might not be the best fit. The web UI simplifies workflow management, and the developer
 experience is continuously improving, but defining workflows as code is central to how Airflow works — so some coding is always required.

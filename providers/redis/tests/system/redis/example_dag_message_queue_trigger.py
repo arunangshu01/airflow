@@ -22,7 +22,7 @@ from airflow.providers.standard.operators.empty import EmptyOperator
 from airflow.sdk import DAG, Asset, AssetWatcher
 
 # Define a trigger that listens to an external message queue (Redis in this case)
-trigger = MessageQueueTrigger(queue="redis+pubsub://localhost:6379/test")
+trigger = MessageQueueTrigger(scheme="redis+pubsub", channels=["test"])
 
 # Define an asset that watches for messages on the queue
 asset = Asset("redis_queue_asset_1", watchers=[AssetWatcher(name="redis_watcher_1", trigger=trigger)])
@@ -34,5 +34,5 @@ with DAG(dag_id="example_redis_watcher_1", schedule=[asset]) as dag:
 
 from tests_common.test_utils.system_tests import get_test_run  # noqa: E402
 
-# Needed to run the example DAG with pytest (see: tests/system/README.md#run_via_pytest)
+# Needed to run the example DAG with pytest (see: contributing-docs/testing/system_tests.rst)
 test_run = get_test_run(dag)

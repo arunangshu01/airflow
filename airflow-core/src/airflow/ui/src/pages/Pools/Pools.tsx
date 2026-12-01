@@ -16,22 +16,28 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { Box, HStack, Skeleton } from "@chakra-ui/react";
-import { createListCollection } from "@chakra-ui/react/collection";
 import { useState } from "react";
+
+import { Skeleton } from "@chakra-ui/react";
+import { createListCollection } from "@chakra-ui/react/collection";
 import { useTranslation } from "react-i18next";
 import { useSearchParams } from "react-router-dom";
 
 import { usePoolServiceGetPools } from "openapi/queries";
 import type { PoolResponse } from "openapi/requests/types.gen";
+
+import { Select } from "src/system-components";
+
 import { DataTable } from "src/components/DataTable";
 import type { CardDef } from "src/components/DataTable/types";
 import { useTableURLState } from "src/components/DataTable/useTableUrlState";
 import { ErrorAlert } from "src/components/ErrorAlert";
 import { SearchBar } from "src/components/SearchBar";
-import { Select } from "src/components/ui";
+
 import type { SearchParamsKeysType } from "src/constants/searchParams";
 import { SearchParamsKeys } from "src/constants/searchParams";
+import { useAdvancedSearch } from "src/hooks/useAdvancedSearch";
+import { useDocumentTitle } from "src/utils";
 
 import AddPoolButton from "./AddPoolButton";
 import PoolBarCard from "./PoolBarCard";
@@ -46,6 +52,8 @@ const cardDef = (): CardDef<PoolResponse> => ({
 export const Pools = () => {
   const { t: translate } = useTranslation(["admin", "common"]);
 
+  useDocumentTitle(translate("common:admin.Pools"));
+
   const poolSortOptions = createListCollection({
     items: [
       { label: translate("pools.sort.asc"), value: "name" },
@@ -53,8 +61,9 @@ export const Pools = () => {
     ],
   });
   const [searchParams, setSearchParams] = useSearchParams();
-  const { NAME_PATTERN: NAME_PATTERN_PARAM }: SearchParamsKeysType = SearchParamsKeys;
-  const [poolNamePattern, setPoolNamePattern] = useState(searchParams.get(NAME_PATTERN_PARAM) ?? undefined);
+  const { NAME_PATTERN, OFFSET }: SearchParamsKeysType = SearchParamsKeys;
+  const [poolNamePattern, setPoolNamePattern] = useState(searchParams.get(NAME_PATTERN) ?? undefined);
+  const advancedSearch = useAdvancedSearch("pools");
 
   const { setTableURLState, tableURLState } = useTableURLState();
   const { pagination, sorting } = tableURLState;
@@ -65,15 +74,18 @@ export const Pools = () => {
     limit: pagination.pageSize,
     offset: pagination.pageIndex * pagination.pageSize,
     orderBy,
-    poolNamePattern: poolNamePattern ?? undefined,
+    ...(advancedSearch.enabled
+      ? { poolNamePattern: poolNamePattern ?? undefined }
+      : { poolNamePrefixPattern: poolNamePattern ?? undefined }),
   });
 
   const handleSearchChange = (value: string) => {
     if (value) {
-      searchParams.set(NAME_PATTERN_PARAM, value);
+      searchParams.set(NAME_PATTERN, value);
     } else {
-      searchParams.delete(NAME_PATTERN_PARAM);
+      searchParams.delete(NAME_PATTERN);
     }
+    searchParams.delete(OFFSET);
     setSearchParams(searchParams);
     setPoolNamePattern(value);
   };
@@ -92,48 +104,48 @@ export const Pools = () => {
   return (
     <>
       <ErrorAlert error={error} />
-      <SearchBar
-        buttonProps={{ disabled: true }}
-        defaultValue={poolNamePattern ?? ""}
-        onChange={handleSearchChange}
-        placeHolder={translate("pools.searchPlaceholder")}
-      />
-      <HStack gap={4} mt={4}>
-        <Select.Root
-          borderWidth={0}
-          collection={poolSortOptions}
-          defaultValue={["name"]}
-          onValueChange={handleSortChange}
-          width={130}
-        >
-          <Select.Trigger>
-            <Select.ValueText placeholder={translate("pools.sort.placeholder")} />
-          </Select.Trigger>
+      <DataTable
+        cardDef={cardDef()}
+        columns={[]}
+        data={data ? data.pools : []}
+        displayMode="card"
+        filterActions={
+          <SearchBar
+            advancedSearch={advancedSearch}
+            defaultValue={poolNamePattern ?? ""}
+            onChange={handleSearchChange}
+            placeholder={translate("pools.searchPlaceholder")}
+          />
+        }
+        initialState={tableURLState}
+        isLoading={isLoading}
+        modelName="admin:pools.pool"
+        noRowsMessage={translate("pools.noPoolsFound")}
+        onStateChange={setTableURLState}
+        presentationActions={
+          <Select.Root
+            borderWidth={0}
+            collection={poolSortOptions}
+            defaultValue={["name"]}
+            onValueChange={handleSortChange}
+            width={130}
+          >
+            <Select.Trigger>
+              <Select.ValueText placeholder={translate("pools.sort.placeholder")} />
+            </Select.Trigger>
 
-          <Select.Content>
-            {poolSortOptions.items.map((option) => (
-              <Select.Item item={option} key={option.value}>
-                {option.label}
-              </Select.Item>
-            ))}
-          </Select.Content>
-        </Select.Root>
-        <AddPoolButton />
-      </HStack>
-      <Box mt={4}>
-        <DataTable
-          cardDef={cardDef()}
-          columns={[]}
-          data={data ? data.pools : []}
-          displayMode="card"
-          initialState={tableURLState}
-          isLoading={isLoading}
-          modelName={translate("common:admin.Pools")}
-          noRowsMessage={translate("pools.noPoolsFound")}
-          onStateChange={setTableURLState}
-          total={data ? data.total_entries : 0}
-        />
-      </Box>
+            <Select.Content>
+              {poolSortOptions.items.map((option) => (
+                <Select.Item item={option} key={option.value}>
+                  {option.label}
+                </Select.Item>
+              ))}
+            </Select.Content>
+          </Select.Root>
+        }
+        primaryActions={<AddPoolButton />}
+        total={data ? data.total_entries : 0}
+      />
     </>
   );
 };

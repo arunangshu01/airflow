@@ -17,7 +17,10 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 from fastapi import HTTPException, status
+from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
 from sqlalchemy import select
 
@@ -30,10 +33,74 @@ from airflow.api_fastapi.core_api.datamodels.common import (
     BulkUpdateAction,
 )
 from airflow.api_fastapi.core_api.datamodels.pools import (
+    BasePool,
     PoolBody,
+    PoolPatchBody,
 )
 from airflow.api_fastapi.core_api.services.public.common import BulkService
 from airflow.models.pool import Pool
+
+
+def update_orm_from_pydantic(
+    pool: Pool,
+    patch_body: PoolBody | PoolPatchBody,
+    update_mask: list[str] | None,
+) -> Pool:
+    """
+    Update an existing pool.
+
+    :param pool: The existing Pool ORM object to update.
+    :param patch_body: Pydantic model containing the fields to update.
+    :param update_mask: Specific fields to update. If None, all provided fields will be considered.
+    :return: The updated Pool instance.
+    :raises HTTPException: If attempting to update disallowed fields on ``default_pool``.
+    """
+    # Special restriction: default pool only allows limited fields to be patched
+    pool_name = pool.pool
+    if pool_name == Pool.DEFAULT_POOL_NAME:
+        if update_mask and all(mask.strip() in {"slots", "include_deferred"} for mask in update_mask):
+            # Validate only slots/include_deferred
+            try:
+                patch_body_subset = patch_body.model_dump(
+                    include={"slots", "include_deferred"}, exclude_unset=True, by_alias=True
+                )
+                # Re-run validation with BasePool but only on allowed fields
+                PoolPatchBody.model_validate(patch_body_subset)
+            except ValidationError as e:
+                raise RequestValidationError(errors=e.errors())
+        else:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                "Only slots and included_deferred can be modified on Default Pool",
+            )
+    else:
+        fields_to_update = patch_body.model_fields_set
+        try:
+            # Dump with both input + output aliases handled
+            body_dict = patch_body.model_dump(
+                include=fields_to_update,
+                by_alias=True,  # ensures we get the API-facing alias keys
+            )
+
+            # Normalize keys for BasePool (expects "pool")
+            if "name" in body_dict and "pool" not in body_dict:
+                body_dict["pool"] = body_dict.pop("name")
+
+            BasePool.model_validate(body_dict)
+
+        except ValidationError as e:
+            raise RequestValidationError(errors=e.errors())
+
+    # Delegate patch application to the common utility
+    return cast(
+        "Pool",
+        BulkService.apply_patch_with_update_mask(
+            model=pool,
+            patch_body=patch_body,
+            update_mask=update_mask,
+            non_update_fields=None,
+        ),
+    )
 
 
 class BulkPoolService(BulkService[PoolBody]):
@@ -75,7 +142,14 @@ class BulkPoolService(BulkService[PoolBody]):
                 if pool.pool in create_pool_names:
                     if pool.pool in matched_pool_names:
                         existed_pool = existing_pools_dict[pool.pool]
-                        for key, val in pool.model_dump().items():
+                        # Only overwrite fields the request actually provided. Plain ``model_dump()``
+                        # emits every field at its default, so an overwrite that omits e.g.
+                        # ``team_name``/``description``/``include_deferred`` silently resets them on the
+                        # existing pool — most damagingly nulling its multi-team ``team_name`` ownership.
+                        # ``exclude_unset=True`` writes only fields present in the request body, so
+                        # omitted fields keep their current value while an explicitly-set field (even
+                        # ``None``) is still applied.
+                        for key, val in pool.model_dump(exclude_unset=True).items():
                             setattr(existed_pool, key, val)
                     else:
                         self.session.add(Pool(**pool.model_dump()))
@@ -89,8 +163,9 @@ class BulkPoolService(BulkService[PoolBody]):
     def handle_bulk_update(self, action: BulkUpdateAction[PoolBody], results: BulkActionResponse) -> None:
         """Bulk Update pools."""
         to_update_pool_names = {pool.pool for pool in action.entities}
-        _, matched_pool_names, not_found_pool_names = self.categorize_pools(to_update_pool_names)
-
+        existing_pools_dict, matched_pool_names, not_found_pool_names = self.categorize_pools(
+            to_update_pool_names
+        )
         try:
             if action.action_on_non_existence == BulkActionNotOnExistence.FAIL and not_found_pool_names:
                 raise HTTPException(
@@ -101,24 +176,15 @@ class BulkPoolService(BulkService[PoolBody]):
                 update_pool_names = matched_pool_names
             else:
                 update_pool_names = to_update_pool_names
-
             for pool in action.entities:
-                if pool.pool in update_pool_names:
-                    old_pool = self.session.scalar(select(Pool).filter(Pool.pool == pool.pool).limit(1))
+                if pool.pool not in update_pool_names:
+                    continue
 
-                    data = {
-                        key: val for key, val in pool.model_dump(by_alias=True).items() if val is not None
-                    }
-                    try:
-                        PoolBody(**data)
+                updated_pool = update_orm_from_pydantic(
+                    existing_pools_dict[pool.pool], pool, action.update_mask
+                )
 
-                        for key, val in data.items():
-                            setattr(old_pool, key, val)
-
-                        results.success.append(str(pool.pool))
-
-                    except ValidationError as e:
-                        results.errors.append({"error": f"{e.errors()}"})
+                results.success.append(str(updated_pool.pool))  # use request field, always consistent
 
         except HTTPException as e:
             results.errors.append({"error": f"{e.detail}", "status_code": e.status_code})
@@ -126,7 +192,9 @@ class BulkPoolService(BulkService[PoolBody]):
     def handle_bulk_delete(self, action: BulkDeleteAction[PoolBody], results: BulkActionResponse) -> None:
         """Bulk delete pools."""
         to_delete_pool_names = set(action.entities)
-        _, matched_pool_names, not_found_pool_names = self.categorize_pools(to_delete_pool_names)
+        existing_pools_dict, matched_pool_names, not_found_pool_names = self.categorize_pools(
+            to_delete_pool_names
+        )
 
         try:
             if action.action_on_non_existence == BulkActionNotOnExistence.FAIL and not_found_pool_names:
@@ -134,16 +202,10 @@ class BulkPoolService(BulkService[PoolBody]):
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"The pools with these pool names: {not_found_pool_names} were not found.",
                 )
-            if action.action_on_non_existence == BulkActionNotOnExistence.SKIP:
-                delete_pool_names = matched_pool_names
-            else:
-                delete_pool_names = to_delete_pool_names
 
-            for pool_name in delete_pool_names:
-                existing_pool = self.session.scalar(select(Pool).where(Pool.pool == pool_name).limit(1))
-                if existing_pool:
-                    self.session.delete(existing_pool)
-                    results.success.append(pool_name)
+            for pool_name in matched_pool_names:
+                self.session.delete(existing_pools_dict[pool_name])
+                results.success.append(pool_name)
 
         except HTTPException as e:
             results.errors.append({"error": f"{e.detail}", "status_code": e.status_code})

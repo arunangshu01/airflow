@@ -16,34 +16,45 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { Box, Badge } from "@chakra-ui/react";
 import { Fragment } from "react";
+
+import { Box, Badge } from "@chakra-ui/react";
 import { useTranslation } from "react-i18next";
 import { TbLogicOr } from "react-icons/tb";
+
+import type { NextRunAssetEventResponse } from "openapi/requests/types.gen";
 
 import { AndGateNode } from "./AndGateNode";
 import { AssetNode } from "./AssetNode";
 import { OrGateNode } from "./OrGateNode";
-import type { ExpressionType, NextRunEvent } from "./types";
+import type { ExpressionType } from "./types";
 
 export const AssetExpression = ({
   events,
   expression,
 }: {
-  readonly events?: Array<NextRunEvent>;
-  readonly expression: ExpressionType | null;
+  readonly events?: Array<NextRunAssetEventResponse>;
+  readonly expression: ExpressionType | undefined;
 }) => {
-  const { t: translate } = useTranslation("common");
+  const { t: translate } = useTranslation();
 
-  if (expression === null) {
+  if (expression === undefined) {
     return undefined;
+  }
+
+  // A bare asset or alias at the top level (no all/any wrapper) — render it directly.
+  if ("asset" in expression) {
+    return <AssetNode asset={expression} event={events?.find((ev) => ev.id === expression.asset.id)} />;
+  }
+  if ("alias" in expression) {
+    return <AssetNode asset={expression} />;
   }
 
   return (
     <>
       {"any" in expression ? (
         <OrGateNode>
-          {expression.any?.map((item, index) => (
+          {expression.any.map((item, index) => (
             // eslint-disable-next-line react/no-array-index-key
             <Fragment key={`any-${index}`}>
               {"asset" in item || "alias" in item ? (
@@ -54,7 +65,7 @@ export const AssetExpression = ({
               ) : (
                 <AssetExpression events={events} expression={item} />
               )}
-              {expression.any && index === expression.any.length - 1 ? undefined : (
+              {index === expression.any.length - 1 ? undefined : (
                 <Badge alignItems="center" borderRadius="full" fontSize="sm" px={3} py={1}>
                   <TbLogicOr size={18} />
                   {translate("expression.or")}
@@ -66,7 +77,7 @@ export const AssetExpression = ({
       ) : undefined}
       {"all" in expression ? (
         <AndGateNode>
-          {expression.all?.map((item, index) => (
+          {expression.all.map((item, index) => (
             // eslint-disable-next-line react/no-array-index-key
             <Box display="inline-block" key={`all-${index}`}>
               {"asset" in item || "alias" in item ? (

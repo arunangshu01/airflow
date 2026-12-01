@@ -35,10 +35,32 @@ def test_message_sqs_queue_matches():
     from airflow.providers.amazon.aws.queues.sqs import SqsMessageQueueProvider
 
     provider = SqsMessageQueueProvider()
+    # Standard AWS regions
     assert provider.queue_matches("https://sqs.us-east-1.amazonaws.com/123456789012/my-queue")
     assert not provider.queue_matches("https://sqs.us-east-1.amazonaws.com/123456789012")
     assert not provider.queue_matches("https://sqs.us-east-1.amazonaws.com/123456789012/")
     assert not provider.queue_matches("https://sqs.us-east-1.amazonaws.com/")
+    # AWS China regions use the amazonaws.com.cn endpoint suffix
+    assert provider.queue_matches("https://sqs.cn-north-1.amazonaws.com.cn/123456789012/my-queue")
+    assert provider.queue_matches("https://sqs.cn-northwest-1.amazonaws.com.cn/123456789012/my-queue")
+    assert not provider.queue_matches("https://sqs.cn-north-1.amazonaws.com.cn/123456789012")
+
+
+@pytest.mark.parametrize(
+    ("scheme", "expected_result"),
+    [
+        pytest.param("sqs", True, id="sqs_scheme"),
+        pytest.param("kafka", False, id="kafka_scheme"),
+        pytest.param("redis+pubsub", False, id="redis_scheme"),
+        pytest.param("unknown", False, id="unknown_scheme"),
+    ],
+)
+def test_message_sqs_scheme_matches(scheme, expected_result):
+    """Test the scheme_matches method with various schemes."""
+    from airflow.providers.amazon.aws.queues.sqs import SqsMessageQueueProvider
+
+    provider = SqsMessageQueueProvider()
+    assert provider.scheme_matches(scheme) == expected_result
 
 
 def test_message_sqs_queue_trigger_class():

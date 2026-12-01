@@ -29,6 +29,8 @@ from rich.console import Console
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
+    from fastapi.routing import RouteContext
+    from starlette.routing import BaseRoute
 
 
 click.rich_click.COLOR_SYSTEM = "standard"
@@ -57,7 +59,7 @@ def run_command(cmd: list[str], github_actions: bool, **kwargs) -> subprocess.Co
     with ci_group(
         f"Running command: {' '.join([shlex.quote(arg) for arg in cmd])}", github_actions=github_actions
     ):
-        result = subprocess.run(cmd, **kwargs)
+        result = subprocess.run(cmd, **kwargs)  # noqa: PLW1510 - check is handled below and added by callers
     if result.returncode != 0 and github_actions and kwargs.get("check", False):
         console.print(f"[red]Command failed: {' '.join([shlex.quote(entry) for entry in cmd])}[/]")
         console.print("[red]Please unfold the above group and to investigate the issue[/]")
@@ -67,13 +69,17 @@ def run_command(cmd: list[str], github_actions: bool, **kwargs) -> subprocess.Co
 def generate_openapi_file(app: FastAPI, file_path: Path, prefix: str = "", only_ui: bool = False):
     import yaml
     from fastapi.openapi.utils import get_openapi
-    from fastapi.routing import APIRoute
+    from fastapi.routing import iter_route_contexts
 
+    routes: list[BaseRoute | RouteContext] = list(app.routes)
     if only_ui:
-        for route in app.routes:
-            if not isinstance(route, APIRoute):
-                continue
-            route.include_in_schema = route.path.startswith("/ui/")
+        routes = []
+        for context in iter_route_contexts(app.routes):
+            if context.path and context.path.startswith("/ui/"):
+                # ui_router sets include_in_schema=False to keep these routes out of the public spec, and
+                # FastAPI fixes that flag on an included route when it first resolves it.
+                object.__setattr__(context, "include_in_schema", True)
+                routes.append(context)
 
     with file_path.open("w+") as f:
         openapi_schema = get_openapi(
@@ -81,7 +87,7 @@ def generate_openapi_file(app: FastAPI, file_path: Path, prefix: str = "", only_
             version=app.version,
             openapi_version=app.openapi_version,
             description=app.description,
-            routes=app.routes,
+            routes=routes,
         )
         if prefix:
             openapi_schema["paths"] = {
@@ -122,8 +128,7 @@ def get_provider_id_from_path(file_path: Path) -> str | None:
             for providers_root_candidate in parent.parents:
                 if providers_root_candidate.name == "providers":
                     return parent.relative_to(providers_root_candidate).as_posix().replace("/", ".")
-            else:
-                return None
+            return None
     return None
 
 

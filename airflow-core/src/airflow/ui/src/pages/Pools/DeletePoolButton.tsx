@@ -20,16 +20,17 @@ import { useDisclosure } from "@chakra-ui/react";
 import { useTranslation } from "react-i18next";
 import { FiTrash2 } from "react-icons/fi";
 
+import { IconButton } from "src/system-components";
+
 import DeleteDialog from "src/components/DeleteDialog";
-import ActionButton from "src/components/ui/ActionButton";
+
 import { useDeletePool } from "src/queries/useDeletePool";
 
 type Props = {
   readonly poolName: string;
-  readonly withText?: boolean;
 };
 
-const DeletePoolButton = ({ poolName, withText = false }: Props) => {
+const DeletePoolButton = ({ poolName }: Props) => {
   const { t: translate } = useTranslation("admin");
   const { onClose, onOpen, open } = useDisclosure();
   const { isPending, mutate } = useDeletePool({
@@ -38,15 +39,9 @@ const DeletePoolButton = ({ poolName, withText = false }: Props) => {
 
   return (
     <>
-      <ActionButton
-        actionName={translate("pools.delete.title")}
-        colorPalette="red"
-        icon={<FiTrash2 />}
-        onClick={onOpen}
-        text={translate("pools.delete.warning")}
-        variant="solid"
-        withText={withText}
-      />
+      <IconButton colorPalette="danger" label={translate("pools.delete.title")} onClick={onOpen}>
+        <FiTrash2 />
+      </IconButton>
 
       <DeleteDialog
         isDeleting={isPending}

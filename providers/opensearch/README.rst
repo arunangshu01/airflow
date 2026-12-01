@@ -23,9 +23,8 @@
 
 Package ``apache-airflow-providers-opensearch``
 
-Release: ``1.7.2``
+Release: ``1.15.0``
 
-Release Date: ``|PypiReleaseDate|``
 
 `OpenSearch <https://opensearch.org/>`__
 
@@ -37,26 +36,27 @@ This is a provider package for ``opensearch`` provider. All classes for this pro
 are in ``airflow.providers.opensearch`` python package.
 
 You can find package information and changelog for the provider
-in the `documentation <https://airflow.apache.org/docs/apache-airflow-providers-opensearch/1.7.2/>`_.
+in the `documentation <https://airflow.apache.org/docs/apache-airflow-providers-opensearch/1.15.0/>`_.
 
 Installation
 ------------
 
-You can install this package on top of an existing Airflow 2 installation (see ``Requirements`` below
+You can install this package on top of an existing Airflow installation (see ``Requirements`` below
 for the minimum Airflow version supported) via
 ``pip install apache-airflow-providers-opensearch``
 
-The package supports the following python versions: 3.10,3.11,3.12,3.13
+The package supports the following python versions: 3.11,3.12,3.13,3.14
 
 Requirements
 ------------
 
-==================  ==================
-PIP package         Version required
-==================  ==================
-``apache-airflow``  ``>=2.10.0``
-``opensearch-py``   ``>=2.2.0``
-==================  ==================
+==========================================  ==================
+PIP package                                 Version required
+==========================================  ==================
+``apache-airflow``                          ``>=3.0.0``
+``apache-airflow-providers-common-compat``  ``>=1.12.0``
+``opensearch-py``                           ``>=2.2.0``
+==========================================  ==================
 
 The changelog for the provider package can be found in the
-`changelog <https://airflow.apache.org/docs/apache-airflow-providers-opensearch/1.7.2/changelog.html>`_.
+`changelog <https://airflow.apache.org/docs/apache-airflow-providers-opensearch/1.15.0/changelog.html>`_.

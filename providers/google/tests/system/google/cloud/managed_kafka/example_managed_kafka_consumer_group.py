@@ -18,6 +18,15 @@
 
 """
 Example Airflow DAG for Google Cloud Managed Service for Apache Kafka testing Topic operations.
+
+Requirements:
+    Operator to create a cluster requires GOOGLE_PROVIDER_NETWORK environmental variable
+    that will contain the name of the network that will be used for cluster creation.
+
+    Please, note that if you are running this operator in Google Cloud Composer, this value will be set
+    automatically and will not require any additional configuration.
+    In other cases, the network in which the cluster will be created should be the same as your machine
+    is running in.
 """
 
 from __future__ import annotations
@@ -48,21 +57,28 @@ from airflow.providers.google.cloud.operators.managed_kafka import (
     ManagedKafkaListConsumerGroupsOperator,
     ManagedKafkaUpdateConsumerGroupOperator,
 )
-from airflow.utils.trigger_rule import TriggerRule
 
-from tests_common.test_utils.api_client_helpers import create_airflow_connection
+try:
+    from airflow.sdk import TriggerRule
+except ImportError:
+    # Compatibility for Airflow < 3.1
+    from airflow.utils.trigger_rule import TriggerRule  # type: ignore[no-redef,attr-defined]
+
+from system.google.gcp_api_client_helpers import create_airflow_connection
 
 ENV_ID = os.environ.get("SYSTEM_TESTS_ENV_ID", "default")
 PROJECT_ID = os.environ.get("SYSTEM_TESTS_GCP_PROJECT", "default")
+IS_COMPOSER = bool(os.environ.get("COMPOSER_ENVIRONMENT", ""))
+NETWORK = os.environ.get("GOOGLE_PROVIDER_NETWORK") if not IS_COMPOSER else "default"
 DAG_ID = "managed_kafka_consumer_group_operations"
 LOCATION = "us-central1"
 
-CLUSTER_ID = f"cluster_{DAG_ID}_{ENV_ID}".replace("_", "-")
+CLUSTER_ID = f"cluster-kafka-cg-{ENV_ID}".replace("_", "-")
 CLUSTER_CONF = {
     "gcp_config": {
         "access_config": {
             "network_configs": [
-                {"subnet": f"projects/{PROJECT_ID}/regions/{LOCATION}/subnetworks/default"},
+                {"subnet": f"projects/{PROJECT_ID}/regions/{LOCATION}/subnetworks/{NETWORK}"},
             ],
         },
     },
@@ -145,6 +161,7 @@ with DAG(
         create_airflow_connection(
             connection_id=connection_id,
             connection_conf=connection,
+            is_composer=IS_COMPOSER,
         )
 
     create_connection_task = create_connection(connection_id=CONNECTION_ID)
@@ -249,5 +266,5 @@ with DAG(
 
 from tests_common.test_utils.system_tests import get_test_run  # noqa: E402
 
-# Needed to run the example DAG with pytest (see: tests/system/README.md#run_via_pytest)
+# Needed to run the example DAG with pytest (see: contributing-docs/testing/system_tests.rst)
 test_run = get_test_run(dag)

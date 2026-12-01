@@ -48,21 +48,77 @@ class TestPoolImportCommand:
         """Test import with missing file."""
         non_existent = tmp_path / "non_existent.json"
         with pytest.raises(SystemExit, match=f"Missing pools file {non_existent}"):
-            pool_command.import_(args=mock.MagicMock(file=non_existent))
+            pool_command.import_(mock.MagicMock(file=non_existent, action_on_existing_key="fail"))
 
     def test_import_invalid_json(self, mock_client, tmp_path):
         """Test import with invalid JSON file."""
         invalid_json = tmp_path / "invalid.json"
         invalid_json.write_text("invalid json")
         with pytest.raises(SystemExit, match="Invalid json file"):
-            pool_command.import_(args=mock.MagicMock(file=invalid_json))
+            pool_command.import_(mock.MagicMock(file=invalid_json, action_on_existing_key="fail"))
 
     def test_import_invalid_pool_config(self, mock_client, tmp_path):
         """Test import with invalid pool configuration."""
         invalid_pool = tmp_path / "invalid_pool.json"
         invalid_pool.write_text(json.dumps([{"invalid": "config"}]))
         with pytest.raises(SystemExit, match="Invalid pool configuration: {'invalid': 'config'}"):
-            pool_command.import_(args=mock.MagicMock(file=invalid_pool))
+            pool_command.import_(mock.MagicMock(file=invalid_pool, action_on_existing_key="fail"))
+
+    @pytest.mark.parametrize(
+        ("pool_config", "expected_reason"),
+        [
+            (
+                {"name": "bad_pool", "slots": "many"},
+                "slots: Input should be a valid integer, unable to parse string as an integer",
+            ),
+            ({"name": "bad_pool", "slots": -5}, "slots: Input should be greater than or equal to -1"),
+            (
+                {"name": "bad_pool", "slots": 1, "include_deferred": "maybe"},
+                "include_deferred: Input should be a valid boolean, unable to interpret input",
+            ),
+            (
+                {"name": "bad_pool", "slots": "many", "include_deferred": "maybe"},
+                "slots: Input should be a valid integer, unable to parse string as an integer; "
+                "include_deferred: Input should be a valid boolean, unable to interpret input",
+            ),
+            ({"name": None, "slots": 1}, "missing required field(s): name"),
+        ],
+        ids=[
+            "non-integer-slots",
+            "slots-below-minimum",
+            "non-boolean-include-deferred",
+            "non-integer-slots-and-non-boolean-include-deferred",
+            "null-name",
+        ],
+    )
+    def test_import_reports_invalid_pool(self, mock_client, tmp_path, pool_config, expected_reason):
+        """Test that an invalid pool value is reported as a readable error instead of a traceback."""
+        pools_file = tmp_path / "pools.json"
+        pools_file.write_text(json.dumps([pool_config]))
+
+        with pytest.raises(SystemExit) as exc_info:
+            pool_command.import_(mock.MagicMock(file=pools_file, action_on_existing_key="fail"))
+
+        assert (
+            str(exc_info.value) == f"Invalid pool {pool_config['name']!r} in {pools_file}: {expected_reason}"
+        )
+        mock_client.pools.bulk.assert_not_called()
+
+    def test_import_reports_invalid_pool_after_valid_one(self, mock_client, tmp_path):
+        """Test that an invalid pool stops the whole import, so the valid pool before it is not sent."""
+        pools_file = tmp_path / "pools.json"
+        pools_file.write_text(
+            json.dumps([{"name": "good_pool", "slots": 1}, {"name": "bad_pool", "slots": "many"}])
+        )
+
+        with pytest.raises(SystemExit) as exc_info:
+            pool_command.import_(mock.MagicMock(file=pools_file, action_on_existing_key="fail"))
+
+        assert str(exc_info.value) == (
+            f"Invalid pool 'bad_pool' in {pools_file}: "
+            "slots: Input should be a valid integer, unable to parse string as an integer"
+        )
+        mock_client.pools.bulk.assert_not_called()
 
     def test_import_success(self, mock_client, tmp_path, capsys):
         """Test successful pool import."""
@@ -87,7 +143,7 @@ class TestPoolImportCommand:
 
         mock_client.pools.bulk.return_value = mock_bulk_builder
 
-        pool_command.import_(args=mock.MagicMock(file=pools_file))
+        pool_command.import_(mock.MagicMock(file=pools_file, action_on_existing_key="fail"))
 
         # Verify bulk operation was called with correct parameters
         mock_client.pools.bulk.assert_called_once()
@@ -108,6 +164,51 @@ class TestPoolImportCommand:
         captured = capsys.readouterr()
         assert str(["test_pool"]) in captured.out
 
+    @pytest.mark.parametrize(
+        ("action_on_existing_key", "expected_enum"),
+        [
+            ("overwrite", BulkActionOnExistence.OVERWRITE),
+            ("skip", BulkActionOnExistence.SKIP),
+            ("fail", BulkActionOnExistence.FAIL),
+        ],
+    )
+    def test_import_action_on_existing_key(
+        self, mock_client, tmp_path, action_on_existing_key, expected_enum
+    ):
+        """Test that --action-on-existing-key is passed through to the bulk API."""
+        pools_file = tmp_path / "pools.json"
+        pools_file.write_text(json.dumps([{"name": "test_pool", "slots": 1}]))
+
+        mock_response = mock.MagicMock()
+        mock_response.success = ["test_pool"]
+        mock_response.errors = []
+        mock_bulk_builder = mock.MagicMock()
+        mock_bulk_builder.create = mock_response
+        mock_client.pools.bulk.return_value = mock_bulk_builder
+
+        pool_command.import_(mock.MagicMock(file=pools_file, action_on_existing_key=action_on_existing_key))
+
+        call_args = mock_client.pools.bulk.call_args[1]
+        action = call_args["pools"].actions[0]
+        assert action.action_on_existence == expected_enum
+
+    def test_import_forwards_team_name(self, mock_client, tmp_path):
+        """Test that team_name in the file reaches the server instead of being sent as null."""
+        pools_file = tmp_path / "pools.json"
+        pools_file.write_text(json.dumps([{"name": "test_pool", "slots": 1, "team_name": "data-team"}]))
+
+        mock_response = mock.MagicMock()
+        mock_response.success = ["test_pool"]
+        mock_response.errors = []
+        mock_bulk_builder = mock.MagicMock()
+        mock_bulk_builder.create = mock_response
+        mock_client.pools.bulk.return_value = mock_bulk_builder
+
+        pool_command.import_(mock.MagicMock(file=pools_file, action_on_existing_key="overwrite"))
+
+        sent = mock_client.pools.bulk.call_args[1]["pools"].model_dump(mode="json")
+        assert sent["actions"][0]["entities"][0]["team_name"] == "data-team"
+
 
 class TestPoolExportCommand:
     """Test cases for pool export command."""
@@ -127,6 +228,7 @@ class TestPoolExportCommand:
             "scheduled_slots": 0,
             "open_slots": 1,
             "deferred_slots": 0,
+            "team_name": None,
         }
         # Create a mock response with proper dictionary attributes
         mock_pools = mock.MagicMock()
@@ -134,7 +236,7 @@ class TestPoolExportCommand:
         mock_pools.total_entries = 1
         mock_client.pools.list.return_value = mock_pools
 
-        pool_command.export(args=mock.MagicMock(file=export_file, output="json"))
+        pool_command.export(mock.MagicMock(file=export_file, output="json"))
 
         # Verify the exported file content
         exported_data = json.loads(export_file.read_text())
@@ -149,10 +251,38 @@ class TestPoolExportCommand:
         expected_output = f"Exported {len(exported_data)} pool(s) to {export_file}"
         assert expected_output in captured.out.replace("\n", "")
 
-    def test_export_non_json_output(self, mock_client, tmp_path, capsys):
-        """Test pool export with non-json output format."""
-        # Create a proper dictionary structure
-        mock_pool = {
+    @pytest.mark.parametrize("output_format", ["table", "yaml", "plain"])
+    def test_export_non_json_uses_airflow_console(self, mock_client, tmp_path, output_format):
+        """Test that non-JSON export delegates to AirflowConsole.print_as() with correct data and format."""
+        pool_attrs = {
+            "name": "test_pool",
+            "slots": 5,
+            "description": "Test pool",
+            "include_deferred": True,
+            "occupied_slots": 0,
+            "running_slots": 0,
+            "queued_slots": 0,
+            "scheduled_slots": 0,
+            "open_slots": 5,
+            "deferred_slots": 0,
+            "team_name": None,
+        }
+        mock_pools = mock.MagicMock()
+        mock_pools.pools = [type("Pool", (), pool_attrs)()]
+        mock_pools.total_entries = 1
+        mock_client.pools.list.return_value = mock_pools
+
+        with mock.patch("airflowctl.ctl.commands.pool_command.AirflowConsole") as mock_console_cls:
+            pool_command.export(mock.MagicMock(file=tmp_path / "unused.json", output=output_format))
+            mock_console_cls.return_value.print_as.assert_called_once_with(
+                data=[pool_attrs],
+                output=output_format,
+            )
+
+    def test_export_includes_team_name(self, mock_client, tmp_path):
+        """Test that export writes team_name so the file can be imported back without losing it."""
+        export_file = tmp_path / "export.json"
+        pool_attrs = {
             "name": "test_pool",
             "slots": 1,
             "description": "Test pool",
@@ -163,21 +293,17 @@ class TestPoolExportCommand:
             "scheduled_slots": 0,
             "open_slots": 1,
             "deferred_slots": 0,
+            "team_name": "data-team",
         }
-        # Create a mock response with a proper pools attribute
         mock_pools = mock.MagicMock()
-        mock_pools.pools = [mock.MagicMock(**mock_pool)]
+        mock_pools.pools = [type("Pool", (), pool_attrs)()]
         mock_pools.total_entries = 1
         mock_client.pools.list.return_value = mock_pools
 
-        pool_command.export(args=mock.MagicMock(file=tmp_path / "unused.json", output="table"))
+        pool_command.export(mock.MagicMock(file=export_file, output="json"))
 
-        # Verify console output contains the raw dict
-        captured = capsys.readouterr()
-        assert "test_pool" in captured.out
-        assert "slots" in captured.out
-        assert "description" in captured.out
-        assert "include_deferred" in captured.out
+        exported_data = json.loads(export_file.read_text())
+        assert exported_data[0]["team_name"] == "data-team"
 
     def test_export_failure(self, mock_client, tmp_path):
         """Test pool export with API failure."""
@@ -185,4 +311,37 @@ class TestPoolExportCommand:
         mock_client.pools.list.side_effect = Exception("API Error")
 
         with pytest.raises(SystemExit, match="Failed to export pools: API Error"):
-            pool_command.export(args=mock.MagicMock(file=export_file, output="json"))
+            pool_command.export(mock.MagicMock(file=export_file, output="json"))
+
+    def test_export_json_file_path_containing_markup(self, mock_client, tmp_path, capsys):
+        """Test that exporting to a file path containing markup tags does not crash."""
+        markup_dir = tmp_path / "dir["
+        markup_dir.mkdir()
+        export_file = markup_dir / "test].json"
+        mock_pools = mock.MagicMock()
+        mock_pools.pools = [
+            type(
+                "Pool",
+                (),
+                {
+                    "name": "p",
+                    "slots": 1,
+                    "description": "",
+                    "include_deferred": False,
+                    "occupied_slots": 0,
+                    "running_slots": 0,
+                    "queued_slots": 0,
+                    "scheduled_slots": 0,
+                    "open_slots": 1,
+                    "deferred_slots": 0,
+                    "team_name": None,
+                },
+            )()
+        ]
+        mock_pools.total_entries = 1
+        mock_client.pools.list.return_value = mock_pools
+
+        pool_command.export(mock.MagicMock(file=export_file, output="json"))
+
+        out = capsys.readouterr().out.replace("\n", "")
+        assert str(export_file) in out

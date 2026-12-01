@@ -22,8 +22,10 @@ from tempfile import NamedTemporaryFile
 from unittest import mock
 
 import pytest
+from sqlalchemy import delete
 
 from airflow.models import TaskInstance as TI
+from airflow.providers.common.compat.sdk import timezone
 from airflow.providers.google.marketing_platform.operators.campaign_manager import (
     GoogleCampaignManagerBatchInsertConversionsOperator,
     GoogleCampaignManagerBatchUpdateConversionsOperator,
@@ -32,10 +34,11 @@ from airflow.providers.google.marketing_platform.operators.campaign_manager impo
     GoogleCampaignManagerInsertReportOperator,
     GoogleCampaignManagerRunReportOperator,
 )
-from airflow.utils import timezone
 from airflow.utils.session import create_session
 
-API_VERSION = "v4"
+from tests_common.test_utils.taskinstance import run_task_instance
+
+API_VERSION = "v5"
 GCP_CONN_ID = "google_cloud_default"
 
 CONVERSION = {
@@ -74,7 +77,7 @@ class TestGoogleCampaignManagerDeleteReportOperator:
             api_version=API_VERSION,
             task_id="test_task",
         )
-        op.execute(context=None)
+        op.execute(context={})
         hook_mock.assert_called_once_with(
             gcp_conn_id=GCP_CONN_ID,
             api_version=API_VERSION,
@@ -84,16 +87,36 @@ class TestGoogleCampaignManagerDeleteReportOperator:
             profile_id=PROFILE_ID, report_id=REPORT_ID
         )
 
+    @pytest.mark.parametrize(
+        ("report_name", "report_id"),
+        [
+            pytest.param(None, None, id="both-missing"),
+            pytest.param(REPORT_NAME, REPORT_ID, id="both-provided"),
+        ],
+    )
+    def test_missing_or_conflicting_report_params_fail_at_construction(self, report_name, report_id):
+        # Provision checks on templated fields stay in `__init__` (rewritten with
+        # `is not None` polarity) so static authoring mistakes surface at Dag parse
+        # time — see https://github.com/apache/airflow/issues/70296.
+        with pytest.raises(ValueError, match="Please provide exactly one of `report_name` or `report_id`"):
+            GoogleCampaignManagerDeleteReportOperator(
+                profile_id=PROFILE_ID,
+                report_name=report_name,
+                report_id=report_id,
+                api_version=API_VERSION,
+                task_id="test_task",
+            )
+
 
 @pytest.mark.db_test
 class TestGoogleCampaignManagerDownloadReportOperator:
     def setup_method(self):
         with create_session() as session:
-            session.query(TI).delete()
+            session.execute(delete(TI))
 
     def teardown_method(self):
         with create_session() as session:
-            session.query(TI).delete()
+            session.execute(delete(TI))
 
     @mock.patch("airflow.providers.google.marketing_platform.operators.campaign_manager.http")
     @mock.patch("airflow.providers.google.marketing_platform.operators.campaign_manager.tempfile")
@@ -198,7 +221,7 @@ class TestGoogleCampaignManagerDownloadReportOperator:
         dr = dag_maker.create_dagrun()
 
         for ti in dr.get_task_instances():
-            ti.run()
+            run_task_instance(ti, dag_maker.dag.get_task(ti.task_id))
 
         gcs_hook_mock.return_value.upload.assert_called_once_with(
             bucket_name=BUCKET_NAME,

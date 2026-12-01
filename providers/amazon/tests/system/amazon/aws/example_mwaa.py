@@ -24,6 +24,7 @@ from airflow.providers.amazon.aws.hooks.mwaa import MwaaHook
 from airflow.providers.amazon.aws.hooks.sts import StsHook
 from airflow.providers.amazon.aws.operators.mwaa import MwaaTriggerDagRunOperator
 from airflow.providers.amazon.aws.sensors.mwaa import MwaaDagRunSensor, MwaaTaskSensor
+from airflow.providers.common.compat.sdk import timezone
 
 from tests_common.test_utils.version_compat import AIRFLOW_V_3_0_PLUS
 
@@ -95,7 +96,9 @@ def test_iam_fallback(role_to_assume_arn, mwaa_env_name):
 
     mwaa_hook = MwaaHook()
     mwaa_hook.conn = session.client("mwaa")
-    response = mwaa_hook.invoke_rest_api(env_name=mwaa_env_name, path="/dags", method="GET")
+    response = mwaa_hook.invoke_rest_api(
+        env_name=mwaa_env_name, path="/dags", method="GET", airflow_version=3
+    )
     return "dags" in response["RestApiResponse"]
 
 
@@ -103,7 +106,6 @@ with DAG(
     dag_id=DAG_ID,
     schedule="@once",
     start_date=datetime(2021, 1, 1),
-    tags=["example"],
     catchup=False,
 ) as dag:
     test_context = sys_test_context_task()
@@ -116,8 +118,10 @@ with DAG(
     trigger_dag_run = MwaaTriggerDagRunOperator(
         task_id="trigger_dag_run",
         env_name=env_name,
+        logical_date=datetime.now(timezone.utc).isoformat(),
         trigger_dag_id=trigger_dag_id,
         wait_for_completion=True,
+        airflow_version=3,
     )
     # [END howto_operator_mwaa_trigger_dag_run]
 
@@ -144,8 +148,10 @@ with DAG(
     trigger_dag_run_dont_wait = MwaaTriggerDagRunOperator(
         task_id="trigger_dag_run_dont_wait",
         env_name=env_name,
+        logical_date=datetime.now(timezone.utc).isoformat(),
         trigger_dag_id=trigger_dag_id,
         wait_for_completion=False,
+        airflow_version=3,
     )
 
     wait_for_task_concurrent = MwaaTaskSensor(
@@ -173,5 +179,5 @@ with DAG(
 
 from tests_common.test_utils.system_tests import get_test_run  # noqa: E402
 
-# Needed to run the example DAG with pytest (see: tests/system/README.md#run_via_pytest)
+# Needed to run the example DAG with pytest (see: contributing-docs/testing/system_tests.rst)
 test_run = get_test_run(dag)

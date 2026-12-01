@@ -25,6 +25,7 @@ import pytest
 from airflow.providers.microsoft.azure.hooks.powerbi import (
     PowerBIDatasetRefreshException,
     PowerBIDatasetRefreshStatus,
+    PowerBIHook,
 )
 from airflow.providers.microsoft.azure.triggers.powerbi import (
     PowerBIDatasetListTrigger,
@@ -35,15 +36,6 @@ from airflow.triggers.base import TriggerEvent
 
 from unit.microsoft.azure.test_utils import get_airflow_connection
 
-try:
-    import importlib.util
-
-    if not importlib.util.find_spec("airflow.sdk.bases.hook"):
-        raise ImportError
-
-    BASEHOOK_PATCH_PATH = "airflow.sdk.bases.hook.BaseHook"
-except ImportError:
-    BASEHOOK_PATCH_PATH = "airflow.hooks.base.BaseHook"
 POWERBI_CONN_ID = "powerbi_default"
 DATASET_ID = "dataset_id"
 GROUP_ID = "group_id"
@@ -105,7 +97,101 @@ def powerbi_workspace_list_trigger(timeout=TIMEOUT) -> PowerBIWorkspaceListTrigg
 
 
 class TestPowerBITrigger:
-    @mock.patch(f"{BASEHOOK_PATCH_PATH}.get_connection", side_effect=get_airflow_connection)
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["Completed", "Failed", "TimedOut", "Cancelled", "Disabled"])
+    @mock.patch.object(PowerBIHook, "run", autospec=True)
+    async def test_enhanced_refresh_terminal_event(self, mock_run, powerbi_trigger, status):
+        history = {
+            "value": [{"requestId": DATASET_REFRESH_ID, "refreshType": "ViaEnhancedApi", "status": "Unknown"}]
+        }
+        details = {
+            "status": "Unknown",
+            "extendedStatus": status,
+            "messages": [{"type": "Error", "message": "Synthetic engine message"}],
+            "serviceExceptionJson": '{"errorCode":"SyntheticRefreshError"}',
+        }
+        mock_run.side_effect = [history, details, history, details]
+
+        events = [event async for event in powerbi_trigger.run()]
+
+        assert len(events) == 1
+        assert events[0].payload["status"] == ("success" if status == "Completed" else "error")
+        assert events[0].payload["dataset_refresh_status"] == status
+        assert events[0].payload["dataset_refresh_id"] == DATASET_REFRESH_ID
+        if status != "Completed":
+            assert "Synthetic engine message" in events[0].payload["message"]
+            assert "SyntheticRefreshError" in events[0].payload["message"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "null_fields", [(), ("messages",), ("refreshAttempts",), ("messages", "refreshAttempts")]
+    )
+    @pytest.mark.parametrize("status", ["InProgress", "NotStarted", "Unknown"])
+    @mock.patch.object(PowerBIHook, "cancel_dataset_refresh", autospec=True)
+    @mock.patch("airflow.providers.microsoft.azure.triggers.powerbi.asyncio.sleep", autospec=True)
+    @mock.patch.object(PowerBIHook, "run", autospec=True)
+    async def test_enhanced_refresh_messages_do_not_end_polling(
+        self, mock_run, mock_sleep, mock_cancel, powerbi_trigger, status, null_fields
+    ):
+        history = {
+            "value": [{"requestId": DATASET_REFRESH_ID, "refreshType": "ViaEnhancedApi", "status": "Unknown"}]
+        }
+        active = {
+            "status": "Unknown",
+            "extendedStatus": status,
+            "messages": [
+                {"type": "Error", "message": "Synthetic retried attempt error"},
+                {"type": "Error", "code": "SyntheticMessageWithoutText"},
+            ],
+        }
+        for field in null_fields:
+            active[field] = None
+        mock_run.side_effect = [
+            history,
+            active,
+            history,
+            active,
+            history,
+            {"status": "Completed", "extendedStatus": "Completed"},
+        ]
+
+        events = [event async for event in powerbi_trigger.run()]
+
+        assert len(events) == 1
+        assert events[0].payload["status"] == "success"
+        assert events[0].payload["dataset_refresh_status"] == "Completed"
+        mock_sleep.assert_awaited_once_with(CHECK_INTERVAL)
+        mock_cancel.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["Unknown", "NotStarted", "InProgress"])
+    @mock.patch("airflow.providers.microsoft.azure.triggers.powerbi.time.monotonic", autospec=True)
+    @mock.patch("airflow.providers.microsoft.azure.triggers.powerbi.asyncio.sleep", autospec=True)
+    @mock.patch.object(PowerBIHook, "run", autospec=True)
+    async def test_enhanced_refresh_active_times_out(
+        self, mock_run, mock_sleep, mock_monotonic, powerbi_trigger, status
+    ):
+        history = {
+            "value": [{"requestId": DATASET_REFRESH_ID, "refreshType": "ViaEnhancedApi", "status": "Unknown"}]
+        }
+        details = {"status": "Unknown", "extendedStatus": status}
+        mock_run.side_effect = [history, details, history, details]
+        mock_monotonic.return_value = 0
+
+        async def advance_clock(delay):
+            mock_monotonic.return_value = TIMEOUT + 1
+
+        mock_sleep.side_effect = advance_clock
+
+        events = [event async for event in powerbi_trigger.run()]
+
+        assert len(events) == 1
+        assert events[0].payload["status"] == "error"
+        assert events[0].payload["dataset_refresh_status"] == "In Progress"
+        assert "Timeout occurred" in events[0].payload["message"]
+        mock_sleep.assert_awaited_once_with(CHECK_INTERVAL)
+
+    @mock.patch.object(PowerBIHook, "get_connection", side_effect=get_airflow_connection)
     def test_powerbi_trigger_serialization(self, connection):
         """Asserts that the PowerBI Trigger correctly serializes its arguments and classpath."""
         powerbi_trigger = PowerBITrigger(
@@ -122,7 +208,7 @@ class TestPowerBITrigger:
         )
 
         classpath, kwargs = powerbi_trigger.serialize()
-        assert classpath == f"{MODULE}.triggers.powerbi.PowerBITrigger"
+        assert classpath == f"{PowerBITrigger.__module__}.PowerBITrigger"
         assert kwargs == {
             "conn_id": POWERBI_CONN_ID,
             "dataset_id": DATASET_ID,
@@ -134,11 +220,12 @@ class TestPowerBITrigger:
             "check_interval": CHECK_INTERVAL,
             "wait_for_termination": True,
             "request_body": REQUEST_BODY,
+            "cancel_on_error": True,
         }
 
     @pytest.mark.asyncio
-    @mock.patch(f"{MODULE}.hooks.powerbi.PowerBIHook.get_refresh_details_by_refresh_id")
-    @mock.patch(f"{MODULE}.hooks.powerbi.PowerBIHook.trigger_dataset_refresh")
+    @mock.patch.object(PowerBIHook, "get_refresh_details_by_refresh_id")
+    @mock.patch.object(PowerBIHook, "trigger_dataset_refresh")
     async def test_powerbi_trigger_run_inprogress(
         self, mock_trigger_dataset_refresh, mock_get_refresh_details_by_refresh_id, powerbi_trigger
     ):
@@ -156,8 +243,8 @@ class TestPowerBITrigger:
         asyncio.get_event_loop().stop()
 
     @pytest.mark.asyncio
-    @mock.patch(f"{MODULE}.hooks.powerbi.PowerBIHook.get_refresh_details_by_refresh_id")
-    @mock.patch(f"{MODULE}.hooks.powerbi.PowerBIHook.trigger_dataset_refresh")
+    @mock.patch.object(PowerBIHook, "get_refresh_details_by_refresh_id")
+    @mock.patch.object(PowerBIHook, "trigger_dataset_refresh")
     async def test_powerbi_trigger_run_failed(
         self, mock_trigger_dataset_refresh, mock_get_refresh_details_by_refresh_id, powerbi_trigger
     ):
@@ -182,10 +269,11 @@ class TestPowerBITrigger:
         assert expected == actual
 
     @pytest.mark.asyncio
-    @mock.patch(f"{MODULE}.hooks.powerbi.PowerBIHook.trigger_dataset_refresh")
+    @mock.patch.object(PowerBIHook, "trigger_dataset_refresh")
     async def test_powerbi_trigger_run_trigger_refresh(self, mock_trigger_dataset_refresh, powerbi_trigger):
         """Assert event is triggered upon successful new refresh trigger."""
         powerbi_trigger.dataset_refresh_id = None
+        powerbi_trigger.wait_for_termination = False
         mock_trigger_dataset_refresh.return_value = DATASET_REFRESH_ID
 
         task = [i async for i in powerbi_trigger.run()]
@@ -201,8 +289,8 @@ class TestPowerBITrigger:
         assert response in task
 
     @pytest.mark.asyncio
-    @mock.patch(f"{MODULE}.hooks.powerbi.PowerBIHook.get_refresh_details_by_refresh_id")
-    @mock.patch(f"{MODULE}.hooks.powerbi.PowerBIHook.trigger_dataset_refresh")
+    @mock.patch.object(PowerBIHook, "get_refresh_details_by_refresh_id")
+    @mock.patch.object(PowerBIHook, "trigger_dataset_refresh")
     async def test_powerbi_trigger_run_completed(
         self, mock_trigger_dataset_refresh, mock_get_refresh_details_by_refresh_id, powerbi_trigger
     ):
@@ -227,9 +315,9 @@ class TestPowerBITrigger:
         assert expected == actual
 
     @pytest.mark.asyncio
-    @mock.patch(f"{MODULE}.hooks.powerbi.PowerBIHook.cancel_dataset_refresh")
-    @mock.patch(f"{MODULE}.hooks.powerbi.PowerBIHook.get_refresh_details_by_refresh_id")
-    @mock.patch(f"{MODULE}.hooks.powerbi.PowerBIHook.trigger_dataset_refresh")
+    @mock.patch.object(PowerBIHook, "cancel_dataset_refresh")
+    @mock.patch.object(PowerBIHook, "get_refresh_details_by_refresh_id")
+    @mock.patch.object(PowerBIHook, "trigger_dataset_refresh")
     async def test_powerbi_trigger_run_exception_during_refresh_check_loop(
         self,
         mock_trigger_dataset_refresh,
@@ -255,9 +343,41 @@ class TestPowerBITrigger:
         mock_cancel_dataset_refresh.assert_called_once()
 
     @pytest.mark.asyncio
-    @mock.patch(f"{MODULE}.hooks.powerbi.PowerBIHook.cancel_dataset_refresh")
-    @mock.patch(f"{MODULE}.hooks.powerbi.PowerBIHook.get_refresh_details_by_refresh_id")
-    @mock.patch(f"{MODULE}.hooks.powerbi.PowerBIHook.trigger_dataset_refresh")
+    @mock.patch.object(PowerBIHook, "cancel_dataset_refresh")
+    @mock.patch.object(PowerBIHook, "get_refresh_details_by_refresh_id")
+    async def test_powerbi_trigger_run_exception_does_not_cancel_when_cancel_on_error_is_false(
+        self, mock_get_refresh_details_by_refresh_id, mock_cancel_dataset_refresh
+    ):
+        """A durable operator keeps the refresh running, so that its retry can reconnect to it."""
+        mock_get_refresh_details_by_refresh_id.side_effect = Exception("Test exception")
+        powerbi_trigger = PowerBITrigger(
+            conn_id=POWERBI_CONN_ID,
+            dataset_id=DATASET_ID,
+            dataset_refresh_id=DATASET_REFRESH_ID,
+            group_id=GROUP_ID,
+            check_interval=CHECK_INTERVAL,
+            timeout=TIMEOUT,
+            cancel_on_error=False,
+        )
+
+        events = [event async for event in powerbi_trigger.run()]
+
+        assert events == [
+            TriggerEvent(
+                {
+                    "status": "error",
+                    "dataset_refresh_status": None,
+                    "message": "An error occurred: Test exception",
+                    "dataset_refresh_id": DATASET_REFRESH_ID,
+                }
+            )
+        ]
+        mock_cancel_dataset_refresh.assert_not_called()
+
+    @pytest.mark.asyncio
+    @mock.patch.object(PowerBIHook, "cancel_dataset_refresh")
+    @mock.patch.object(PowerBIHook, "get_refresh_details_by_refresh_id")
+    @mock.patch.object(PowerBIHook, "trigger_dataset_refresh")
     async def test_powerbi_trigger_run_PowerBIDatasetRefreshException_during_refresh_check_loop(
         self,
         mock_trigger_dataset_refresh,
@@ -269,7 +389,11 @@ class TestPowerBITrigger:
         mock_get_refresh_details_by_refresh_id.side_effect = PowerBIDatasetRefreshException("Test exception")
         mock_trigger_dataset_refresh.return_value = DATASET_REFRESH_ID
 
-        task = [i async for i in powerbi_trigger.run()]
+        # Skip the exponential backoff between the retried status fetches.
+        with mock.patch(
+            "airflow.providers.microsoft.azure.triggers.powerbi.asyncio.sleep", new=mock.AsyncMock()
+        ):
+            task = [i async for i in powerbi_trigger.run()]
         response = TriggerEvent(
             {
                 "status": "error",
@@ -284,9 +408,9 @@ class TestPowerBITrigger:
         assert mock_cancel_dataset_refresh.call_count == 1
 
     @pytest.mark.asyncio
-    @mock.patch(f"{MODULE}.hooks.powerbi.PowerBIHook.cancel_dataset_refresh")
-    @mock.patch(f"{MODULE}.hooks.powerbi.PowerBIHook.get_refresh_details_by_refresh_id")
-    @mock.patch(f"{MODULE}.hooks.powerbi.PowerBIHook.trigger_dataset_refresh")
+    @mock.patch.object(PowerBIHook, "cancel_dataset_refresh")
+    @mock.patch.object(PowerBIHook, "get_refresh_details_by_refresh_id")
+    @mock.patch.object(PowerBIHook, "trigger_dataset_refresh")
     async def test_powerbi_trigger_run_exception_during_refresh_cancellation(
         self,
         mock_trigger_dataset_refresh,
@@ -314,8 +438,8 @@ class TestPowerBITrigger:
         mock_cancel_dataset_refresh.assert_called_once()
 
     @pytest.mark.asyncio
-    @mock.patch(f"{MODULE}.hooks.powerbi.PowerBIHook.get_refresh_details_by_refresh_id")
-    @mock.patch(f"{MODULE}.hooks.powerbi.PowerBIHook.trigger_dataset_refresh")
+    @mock.patch.object(PowerBIHook, "get_refresh_details_by_refresh_id")
+    @mock.patch.object(PowerBIHook, "trigger_dataset_refresh")
     async def test_powerbi_trigger_run_exception_without_refresh_id(
         self, mock_trigger_dataset_refresh, mock_get_refresh_details_by_refresh_id, powerbi_trigger
     ):
@@ -339,8 +463,8 @@ class TestPowerBITrigger:
         assert response in task
 
     @pytest.mark.asyncio
-    @mock.patch(f"{MODULE}.hooks.powerbi.PowerBIHook.get_refresh_details_by_refresh_id")
-    @mock.patch(f"{MODULE}.hooks.powerbi.PowerBIHook.trigger_dataset_refresh")
+    @mock.patch.object(PowerBIHook, "get_refresh_details_by_refresh_id")
+    @mock.patch.object(PowerBIHook, "trigger_dataset_refresh")
     async def test_powerbi_trigger_run_timeout(
         self, mock_trigger_dataset_refresh, mock_get_refresh_details_by_refresh_id, powerbi_trigger
     ):
@@ -362,4 +486,58 @@ class TestPowerBITrigger:
             }
         )
 
+        assert expected == actual
+
+    @pytest.mark.asyncio
+    @mock.patch.object(PowerBIHook, "get_refresh_details_by_refresh_id")
+    @mock.patch.object(PowerBIHook, "trigger_dataset_refresh")
+    async def test_powerbi_trigger_waits_for_completion_when_wait_for_termination_true(
+        self, mock_trigger_dataset_refresh, mock_get_refresh_details_by_refresh_id
+    ):
+        # Create trigger without dataset_refresh_id (simulating first-time trigger)
+        trigger = PowerBITrigger(
+            conn_id=POWERBI_CONN_ID,
+            proxies=None,
+            api_version=API_VERSION,
+            dataset_id=DATASET_ID,
+            dataset_refresh_id=None,  # No refresh ID - will trigger new refresh
+            group_id=GROUP_ID,
+            check_interval=CHECK_INTERVAL,
+            wait_for_termination=True,
+            timeout=TIMEOUT,
+            request_body=REQUEST_BODY,
+        )
+
+        # Mock trigger_dataset_refresh to return a new refresh ID
+        mock_trigger_dataset_refresh.return_value = DATASET_REFRESH_ID
+
+        # Mock get_refresh_details to simulate the refresh completing
+        mock_get_refresh_details_by_refresh_id.return_value = {
+            "status": PowerBIDatasetRefreshStatus.COMPLETED,
+            "error": None,
+        }
+
+        # Run the trigger
+        generator = trigger.run()
+        actual = await generator.asend(None)
+
+        # Verify trigger was called
+        mock_trigger_dataset_refresh.assert_called_once_with(
+            dataset_id=DATASET_ID,
+            group_id=GROUP_ID,
+            request_body=REQUEST_BODY,
+        )
+
+        # Verify get_refresh_details was called (proving it's polling, not returning immediately)
+        assert mock_get_refresh_details_by_refresh_id.call_count >= 1
+
+        # Verify the final event shows COMPLETED status (not None)
+        expected = TriggerEvent(
+            {
+                "status": "success",
+                "dataset_refresh_status": PowerBIDatasetRefreshStatus.COMPLETED,
+                "message": f"The dataset refresh {DATASET_REFRESH_ID} has {PowerBIDatasetRefreshStatus.COMPLETED}.",
+                "dataset_refresh_id": DATASET_REFRESH_ID,
+            }
+        )
         assert expected == actual

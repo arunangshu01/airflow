@@ -19,45 +19,56 @@
 import { Flex, Box } from "@chakra-ui/react";
 import { useParams, useSearchParams } from "react-router-dom";
 
-import type { GridRunsResponse } from "openapi/requests";
 import { RunTypeIcon } from "src/components/RunTypeIcon";
-import { useGridTiSummaries } from "src/queries/useGridTISummaries.ts";
+
+import { VersionIndicatorOptions } from "src/constants/showVersionIndicatorOptions";
 
 import { GridButton } from "./GridButton";
-import { TaskInstancesColumn } from "./TaskInstancesColumn";
-import type { GridTask } from "./utils";
-
-const BAR_HEIGHT = 100;
+import { BundleVersionIndicator, DagVersionIndicator } from "./VersionIndicator";
+import { BAR_HEIGHT, NOTE_GRADIENT } from "./constants";
+import {
+  getBundleVersion,
+  getMaxVersionNumber,
+  type GridRunWithVersionFlags,
+} from "./useGridRunsWithVersionFlags";
 
 type Props = {
   readonly max: number;
-  readonly nodes: Array<GridTask>;
-  readonly onCellClick?: () => void;
-  readonly onColumnClick?: () => void;
-  readonly run: GridRunsResponse;
+  readonly onClick?: () => void;
+  readonly run: GridRunWithVersionFlags;
+  readonly showVersionIndicatorMode?: VersionIndicatorOptions;
 };
 
-export const Bar = ({ max, nodes, onCellClick, onColumnClick, run }: Props) => {
+export const Bar = ({ max, onClick, run, showVersionIndicatorMode }: Props) => {
   const { dagId = "", runId } = useParams();
   const [searchParams] = useSearchParams();
 
   const isSelected = runId === run.run_id;
 
-  const search = searchParams.toString();
-  const { data: gridTISummaries } = useGridTiSummaries({ dagId, runId: run.run_id, state: run.state });
-
   return (
     <Box
-      _hover={{ bg: "blue.subtle" }}
-      bg={isSelected ? "blue.muted" : undefined}
+      bg={isSelected ? "brand.emphasized" : undefined}
+      data-run-id={run.run_id}
+      data-selected={isSelected}
       position="relative"
       transition="background-color 0.2s"
     >
+      {run.isBundleVersionChange &&
+      (showVersionIndicatorMode === VersionIndicatorOptions.BUNDLE_VERSION ||
+        showVersionIndicatorMode === VersionIndicatorOptions.ALL) ? (
+        <BundleVersionIndicator bundleVersion={getBundleVersion(run)} />
+      ) : undefined}
+      {run.isDagVersionChange &&
+      (showVersionIndicatorMode === VersionIndicatorOptions.DAG_VERSION ||
+        showVersionIndicatorMode === VersionIndicatorOptions.ALL) ? (
+        <DagVersionIndicator dagVersionNumber={getMaxVersionNumber(run)} orientation="vertical" />
+      ) : undefined}
+
       <Flex
         alignItems="flex-end"
         height={BAR_HEIGHT}
         justifyContent="center"
-        onClick={onColumnClick}
+        onClick={onClick}
         pb="2px"
         px="5px"
         width="18px"
@@ -65,27 +76,24 @@ export const Bar = ({ max, nodes, onCellClick, onColumnClick, run }: Props) => {
       >
         <GridButton
           alignItems="center"
-          color="white"
+          color="fg"
+          colorPalette={run.state ?? "none"}
           dagId={dagId}
+          duration={run.duration}
           flexDir="column"
           height={`${(run.duration / max) * BAR_HEIGHT}px`}
           justifyContent="flex-end"
-          label={run.run_after}
           minHeight="14px"
+          runAfter={run.run_after}
           runId={run.run_id}
-          searchParams={search}
+          searchParams={searchParams.toString()}
           state={run.state}
+          style={run.has_note ? { background: NOTE_GRADIENT } : undefined}
           zIndex={1}
         >
-          {run.run_type !== "scheduled" && <RunTypeIcon runType={run.run_type} size="10px" />}
+          {run.run_type !== "scheduled" && <RunTypeIcon color="white" runType={run.run_type} size="10px" />}
         </GridButton>
       </Flex>
-      <TaskInstancesColumn
-        nodes={nodes}
-        onCellClick={onCellClick}
-        runId={run.run_id}
-        taskInstances={gridTISummaries?.task_instances ?? []}
-      />
     </Box>
   );
 };

@@ -16,12 +16,15 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
+
+import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 
 import { usePoolServiceGetPoolsKey, usePoolServicePostPool } from "openapi/queries";
-import { toaster } from "src/components/ui";
+
+import { toaster } from "src/system-components";
+
 import type { PoolBody } from "src/pages/Pools/PoolForm";
 
 export const useAddPool = ({ onSuccessConfirm }: { onSuccessConfirm: () => void }) => {
@@ -57,6 +60,7 @@ export const useAddPool = ({ onSuccessConfirm }: { onSuccessConfirm: () => void 
 
   const addPool = (poolRequestBody: PoolBody) => {
     const parsedDescription = poolRequestBody.description === "" ? undefined : poolRequestBody.description;
+    const teamName = poolRequestBody.team_name === "" ? undefined : poolRequestBody.team_name;
 
     mutate({
       requestBody: {
@@ -64,6 +68,7 @@ export const useAddPool = ({ onSuccessConfirm }: { onSuccessConfirm: () => void 
         include_deferred: poolRequestBody.include_deferred,
         name: poolRequestBody.name,
         slots: poolRequestBody.slots,
+        team_name: teamName,
       },
     });
   };

@@ -31,8 +31,7 @@ from arango.exceptions import (
     DocumentUpdateError,
 )
 
-from airflow.exceptions import AirflowException
-from airflow.providers.arangodb.version_compat import BaseHook
+from airflow.providers.common.compat.sdk import AirflowException, BaseHook
 
 if TYPE_CHECKING:
     from arango.database import StandardDatabase
@@ -194,7 +193,7 @@ class ArangoDBHook(BaseHook):
         return {
             "hidden_fields": ["port", "extra"],
             "relabeling": {
-                "host": "ArangoDB Host URL or  comma separated list of URLs (coordinators in a cluster)",
+                "host": "ArangoDB Host URL or comma separated list of URLs (coordinators in a cluster)",
                 "schema": "ArangoDB Database",
                 "login": "ArangoDB Username",
                 "password": "ArangoDB Password",

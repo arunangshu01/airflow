@@ -27,14 +27,48 @@ description: |
 # The provider is not yet ready to be released, we will skip it by default when preparing new release waves
 # For providers until we think it should be released.
 state: ready
+lifecycle: production
 
-source-date-epoch: 1754503221
+source-date-epoch: 1793816745
+build-system: hatchling
 
 # Note that those versions are maintained by release manager - do not update them manually
 # with the exception of case where other provider in sources has >= new provider version.
 # In such case adding >= NEW_VERSION and bumping to NEW_VERSION in a provider have
 # to be done in the same PR
 versions:
+  - 3.11.0
+  - 3.10.2
+  - 3.10.1
+  - 3.10.0
+  - 3.9.0
+  - 3.8.1
+  - 3.8.0
+  - 3.7.3
+  - 3.7.2
+  - 3.7.1
+  - 3.7.0
+  - 3.6.5
+  - 3.6.4
+  - 3.6.3
+  - 3.6.2
+  - 3.6.1
+  - 3.6.0
+  - 3.5.0
+  - 3.4.0
+  - 3.3.0
+  - 3.2.0
+  - 3.1.2
+  - 3.1.1
+  - 3.1.0
+  - 3.0.3
+  - 3.0.2
+  - 3.0.1
+  - 3.0.0
+  - 2.4.4
+  - 2.4.3
+  - 2.4.2
+  - 2.4.1
   - 2.4.0
   - 2.3.1
   - 2.3.0
@@ -61,13 +95,24 @@ versions:
   - 1.0.1
   - 1.0.0
 
-excluded-python-versions:
-  - "3.13"
-
 config:
   fab:
     description: This section contains configs specific to FAB provider.
     options:
+      cookie_secure:
+        description: |
+          Cookie with the secure attribute is only sent to the server with an HTTPS connection.
+        version_added: 2.4.0
+        type: boolean
+        example: ~
+        default: "False"
+      cookie_samesite:
+        description: |
+          Whether the cookie is restricted to a first-party or same-site context.
+        version_added: 2.4.0
+        type: string
+        example: ~
+        default: "Lax"
       navbar_color:
         description: |
           Define the color of navigation bar
@@ -132,6 +177,19 @@ config:
         type: string
         example: ~
         default: "True"
+      custom_roles:
+        description: |
+          JSON object mapping custom role names to lists of objects with ``action`` and
+          ``resource`` keys, using FAB permission names such as ``can_read`` and ``DAGs``.
+          Missing roles are created with their permissions during role initialization.
+          Existing roles are skipped, preserving changes made through the UI or CLI.
+          Built-in roles are ignored. Startup initialization requires ``update_fab_perms``.
+          An empty list declares no permissions; normal FAB initialization still grants
+          custom roles ``can_read`` on ``Website``.
+        version_added: ~
+        type: string
+        example: '{"PythonTester": [{"action": "can_read", "resource": "DAGs"}], "Analyst": []}'
+        default: "{{}}"
       auth_backends:
         description: |
           Comma separated list of auth backends to authenticate users of the API.
@@ -168,11 +226,38 @@ config:
       session_lifetime_minutes:
         description: |
           The UI cookie lifetime in minutes. User will be logged out from UI after
-          ``[fab] session_lifetime_minutes`` of non-activity
+          ``[fab] session_lifetime_minutes`` of inactivity: the deadline slides forward on every
+          request, so it is only reached once the session has been idle for the whole period.
+
+          Note that leaving an Airflow UI tab open counts as activity even when nobody is at the
+          keyboard. The UI polls the API in the background and silently re-authenticates whenever
+          its API token expires, which keeps sliding the deadline, so a session with an open tab is
+          never idle and never expires. Use ``[fab] session_max_lifetime_minutes`` to log users out
+          after a fixed period regardless of activity.
         version_added: 2.0.0
         type: integer
         example: ~
         default: "43200"
+      session_max_lifetime_minutes:
+        description: |
+          Maximum lifetime of a UI session in minutes, counted from the login time and never
+          extended by activity. Unlike ``[fab] session_lifetime_minutes``, this deadline is
+          reached even when the user keeps working in the UI, so it forces periodic
+          re-authentication. Set to ``0`` (the default) to disable it.
+
+          The API tokens the UI receives are capped so that they never outlive the deadline: their
+          expiry is the shorter of ``[api_auth] jwt_expiration_time`` and the time left in the
+          session. Without that cap the deadline would only be noticed the next time the UI came
+          back to the auth manager — which it does when its token expires — and an already-issued
+          token would keep working against the API in the meantime.
+
+          This applies to UI sessions only. Tokens minted for programmatic clients by
+          ``POST /auth/token`` belong to no session and always last ``[api_auth]
+          jwt_expiration_time``.
+        version_added: 3.9.0
+        type: integer
+        example: "480"
+        default: "0"
       enable_proxy_fix:
         description: |
           Enable werkzeug ``ProxyFix`` middleware for reverse proxy
@@ -225,8 +310,36 @@ config:
         type: integer
         example: ~
         default: "1"
+      cache_ttl:
+        description: |
+          Number of seconds after which the user cache will expire to refetch updated user and
+          permissions.
+        version_added: 3.2.0
+        type: integer
+        example: ~
+        default: "30"
+      auth_role_public:
+        description: |
+          Role that Anonymous (unauthenticated) users are granted. When set, the FAB auth manager
+          will allow access to the API server and UI without requiring a login, and anonymous
+          requests will be treated as members of the given role. Leave empty (the default) to
+          require authentication.
+
+          This replaces the previous ``AUTH_ROLE_PUBLIC`` setting in ``webserver_config.py``. When
+          both are set, this ``[fab] auth_role_public`` config takes precedence. Setting this
+          config also applies the equivalent ``AUTH_ROLE_PUBLIC`` to the Flask app used by the FAB
+          auth manager, so all FAB auth code paths (FastAPI-based API server and legacy Flask
+          views) honor it consistently.
+        version_added: 3.6.2
+        type: string
+        example: "Admin"
+        default: ""
 
 auth-managers:
   - airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
 
-extra-project-metadata: license-files = ["NOTICE", "*/LICENSE*"]
+db-managers:
+  - airflow.providers.fab.auth_manager.models.db.FABDBManager
+
+cli:
+  - airflow.providers.fab.cli.definition.get_fab_cli_commands

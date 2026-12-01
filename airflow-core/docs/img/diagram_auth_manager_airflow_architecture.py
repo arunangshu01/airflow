@@ -17,7 +17,7 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
-#    "rich>=12.4.4",
+#    "rich>=13.6.0",
 #    "diagrams>=0.23.4",
 # ]
 # ///

@@ -25,10 +25,13 @@ This module contains Google PubSub operators.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable, Sequence
+from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 from google.api_core.gapic_v1.method import DEFAULT, _MethodDefault
+from google.cloud import pubsub_v1
 from google.cloud.pubsub_v1.types import (
     DeadLetterPolicy,
     Duration,
@@ -40,19 +43,27 @@ from google.cloud.pubsub_v1.types import (
     SchemaSettings,
 )
 
-from airflow.configuration import conf
-from airflow.exceptions import AirflowException
+from airflow.exceptions import AirflowProviderDeprecationWarning
+from airflow.providers.common.compat.sdk import AirflowException, conf
 from airflow.providers.google.cloud.hooks.pubsub import PubSubHook
 from airflow.providers.google.cloud.links.pubsub import PubSubSubscriptionLink, PubSubTopicLink
 from airflow.providers.google.cloud.operators.cloud_base import GoogleCloudBaseOperator
 from airflow.providers.google.cloud.triggers.pubsub import PubsubPullTrigger
-from airflow.providers.google.common.consts import GOOGLE_DEFAULT_DEFERRABLE_METHOD_NAME
+from airflow.providers.google.common.consts import (
+    GOOGLE_DEFAULT_DEFERRABLE_METHOD_NAME,
+    PUBSUB_RETURN_IMMEDIATELY_DEPRECATION_MESSAGE,
+)
 from airflow.providers.google.common.hooks.base_google import PROVIDE_PROJECT_ID
 
 if TYPE_CHECKING:
     from google.api_core.retry import Retry
 
-    from airflow.utils.context import Context
+    from airflow.providers.common.compat.sdk import Context
+    from airflow.providers.openlineage.extractors import OperatorLineage
+
+
+class PubSubMessageTransformException(Exception):
+    """Raise when messages failed to convert pubsub received format."""
 
 
 class PubSubCreateTopicOperator(GoogleCloudBaseOperator):
@@ -64,7 +75,7 @@ class PubSubCreateTopicOperator(GoogleCloudBaseOperator):
         :ref:`howto/operator:PubSubCreateTopicOperator`
 
     By default, if the topic already exists, this operator will
-    not cause the DAG to fail. ::
+    not cause the Dag to fail. ::
 
         with DAG("successful DAG") as dag:
             create_topic = PubSubCreateTopicOperator(project_id="my-project", topic="my_new_topic")
@@ -123,6 +134,7 @@ class PubSubCreateTopicOperator(GoogleCloudBaseOperator):
         "project_id",
         "topic",
         "impersonation_chain",
+        "gcp_conn_id",
     )
     ui_color = "#0273d4"
     operator_extra_links = (PubSubTopicLink(),)
@@ -201,7 +213,7 @@ class PubSubCreateSubscriptionOperator(GoogleCloudBaseOperator):
     Subscription can be created in a different project from its topic.
 
     By default, if the subscription already exists, this operator will
-    not cause the DAG to fail. However, the topic must exist in the project. ::
+    not cause the Dag to fail. However, the topic must exist in the project. ::
 
         with DAG("successful DAG") as dag:
             create_subscription = PubSubCreateSubscriptionOperator(
@@ -282,7 +294,7 @@ class PubSubCreateSubscriptionOperator(GoogleCloudBaseOperator):
     :param dead_letter_policy: A policy that specifies the conditions for dead lettering
         messages in this subscription. If dead_letter_policy is not set, dead lettering is
         disabled.
-    :param retry_policy: A policy that specifies how Pub/Sub retries message delivery
+    :param message_retry_policy: A policy that specifies how Pub/Sub retries message delivery
         for this subscription. If not set, the default retry policy is applied. This
         generally implies that messages will be retried as soon as possible for healthy
         subscribers. RetryPolicy will be triggered on NACKs or acknowledgement deadline
@@ -309,6 +321,7 @@ class PubSubCreateSubscriptionOperator(GoogleCloudBaseOperator):
         "subscription",
         "subscription_project_id",
         "impersonation_chain",
+        "gcp_conn_id",
     )
     ui_color = "#0273d4"
     operator_extra_links = (PubSubSubscriptionLink(),)
@@ -331,7 +344,7 @@ class PubSubCreateSubscriptionOperator(GoogleCloudBaseOperator):
         expiration_policy: dict | ExpirationPolicy | None = None,
         filter_: str | None = None,
         dead_letter_policy: dict | DeadLetterPolicy | None = None,
-        retry_policy: dict | RetryPolicy | None = None,
+        message_retry_policy: dict | RetryPolicy | None = None,
         retry: Retry | _MethodDefault = DEFAULT,
         timeout: float | None = None,
         metadata: Sequence[tuple[str, str]] = (),
@@ -354,20 +367,23 @@ class PubSubCreateSubscriptionOperator(GoogleCloudBaseOperator):
         self.expiration_policy = expiration_policy
         self.filter_ = filter_
         self.dead_letter_policy = dead_letter_policy
-        self.retry_policy = retry_policy
+        self.message_retry_policy = message_retry_policy
         self.retry = retry
         self.timeout = timeout
         self.metadata = metadata
         self.impersonation_chain = impersonation_chain
+        self._resolved_subscription_name: str | None = None
 
-    def execute(self, context: Context) -> str:
-        hook = PubSubHook(
+    @cached_property
+    def pubsub_hook(self):
+        return PubSubHook(
             gcp_conn_id=self.gcp_conn_id,
             impersonation_chain=self.impersonation_chain,
         )
 
+    def execute(self, context: Context) -> str:
         self.log.info("Creating subscription for topic %s", self.topic)
-        result = hook.create_subscription(
+        result = self.pubsub_hook.create_subscription(
             project_id=self.project_id,
             topic=self.topic,
             subscription=self.subscription,
@@ -382,19 +398,40 @@ class PubSubCreateSubscriptionOperator(GoogleCloudBaseOperator):
             expiration_policy=self.expiration_policy,
             filter_=self.filter_,
             dead_letter_policy=self.dead_letter_policy,
-            retry_policy=self.retry_policy,
+            retry_policy=self.message_retry_policy,
             retry=self.retry,
             timeout=self.timeout,
             metadata=self.metadata,
         )
 
         self.log.info("Created subscription for topic %s", self.topic)
+
+        # Store resolved subscription for Open Lineage
+        self._resolved_subscription_name = self.subscription or result
+
         PubSubSubscriptionLink.persist(
             context=context,
-            subscription_id=self.subscription or result,  # result returns subscription name
-            project_id=self.project_id or hook.project_id,
+            subscription_id=self._resolved_subscription_name,  # result returns subscription name
+            project_id=self.project_id or self.pubsub_hook.project_id,
         )
         return result
+
+    def get_openlineage_facets_on_complete(self, _) -> OperatorLineage:
+        from airflow.providers.common.compat.openlineage.facet import Dataset
+        from airflow.providers.openlineage.extractors import OperatorLineage
+
+        topic_project_id = self.project_id or self.pubsub_hook.project_id
+        subscription_project_id = self.subscription_project_id or topic_project_id
+
+        return OperatorLineage(
+            inputs=[Dataset(namespace="pubsub", name=f"topic:{topic_project_id}:{self.topic}")],
+            outputs=[
+                Dataset(
+                    namespace="pubsub",
+                    name=f"subscription:{subscription_project_id}:{self._resolved_subscription_name}",
+                )
+            ],
+        )
 
 
 class PubSubDeleteTopicOperator(GoogleCloudBaseOperator):
@@ -406,7 +443,7 @@ class PubSubDeleteTopicOperator(GoogleCloudBaseOperator):
         :ref:`howto/operator:PubSubDeleteTopicOperator`
 
     By default, if the topic does not exist, this operator will
-    not cause the DAG to fail. ::
+    not cause the Dag to fail. ::
 
         with DAG("successful DAG") as dag:
             PubSubDeleteTopicOperator(project_id="my-project", topic="non_existing_topic")
@@ -452,6 +489,7 @@ class PubSubDeleteTopicOperator(GoogleCloudBaseOperator):
         "project_id",
         "topic",
         "impersonation_chain",
+        "gcp_conn_id",
     )
     ui_color = "#cb4335"
 
@@ -553,6 +591,7 @@ class PubSubDeleteSubscriptionOperator(GoogleCloudBaseOperator):
         "project_id",
         "subscription",
         "impersonation_chain",
+        "gcp_conn_id",
     )
     ui_color = "#cb4335"
 
@@ -654,6 +693,9 @@ class PubSubPublishMessageOperator(GoogleCloudBaseOperator):
         ordering_key in PubsubMessage will be delivered to the subscribers in the order
         in which they are received by the Pub/Sub system. Otherwise, they may be
         delivered in any order. Default is False.
+    :param enable_open_telemetry_tracing: If true, enables OpenTelemetry tracing for
+        published messages. This allows distributed tracing of messages as they flow
+        through Pub/Sub topics. Default is False.
     :param impersonation_chain: Optional service account to impersonate using short-term
         credentials, or chained list of accounts required to get the access_token
         of the last account in the list, which will be impersonated in the request.
@@ -669,7 +711,9 @@ class PubSubPublishMessageOperator(GoogleCloudBaseOperator):
         "topic",
         "messages",
         "enable_message_ordering",
+        "enable_open_telemetry_tracing",
         "impersonation_chain",
+        "gcp_conn_id",
     )
     ui_color = "#0273d4"
 
@@ -681,6 +725,7 @@ class PubSubPublishMessageOperator(GoogleCloudBaseOperator):
         project_id: str = PROVIDE_PROJECT_ID,
         gcp_conn_id: str = "google_cloud_default",
         enable_message_ordering: bool = False,
+        enable_open_telemetry_tracing: bool = False,
         impersonation_chain: str | Sequence[str] | None = None,
         **kwargs,
     ) -> None:
@@ -690,27 +735,47 @@ class PubSubPublishMessageOperator(GoogleCloudBaseOperator):
         self.messages = messages
         self.gcp_conn_id = gcp_conn_id
         self.enable_message_ordering = enable_message_ordering
+        self.enable_open_telemetry_tracing = enable_open_telemetry_tracing
         self.impersonation_chain = impersonation_chain
 
-    def execute(self, context: Context) -> None:
-        hook = PubSubHook(
+    @cached_property
+    def pubsub_hook(self):
+        return PubSubHook(
             gcp_conn_id=self.gcp_conn_id,
             impersonation_chain=self.impersonation_chain,
             enable_message_ordering=self.enable_message_ordering,
+            enable_open_telemetry_tracing=self.enable_open_telemetry_tracing,
         )
 
+    def execute(self, context: Context) -> None:
         self.log.info("Publishing to topic %s", self.topic)
-        hook.publish(project_id=self.project_id, topic=self.topic, messages=self.messages)
+        self.pubsub_hook.publish(project_id=self.project_id, topic=self.topic, messages=self.messages)
         self.log.info("Published to topic %s", self.topic)
+
+    def get_openlineage_facets_on_complete(self, _) -> OperatorLineage:
+        from airflow.providers.common.compat.openlineage.facet import Dataset
+        from airflow.providers.openlineage.extractors import OperatorLineage
+
+        project_id = self.project_id or self.pubsub_hook.project_id
+        output_dataset = [Dataset(namespace="pubsub", name=f"topic:{project_id}:{self.topic}")]
+
+        return OperatorLineage(outputs=output_dataset)
 
 
 class PubSubPullOperator(GoogleCloudBaseOperator):
     """
     Pulls messages from a PubSub subscription and passes them through XCom.
 
-    If the queue is empty, returns empty list - never waits for messages.
-    If you do need to wait, please use :class:`airflow.providers.google.cloud.sensors.PubSubPullSensor`
-    instead.
+    In non-deferrable mode, ``return_immediately=True`` returns an empty list when the
+    queue is empty; ``return_immediately=False`` makes the Pub/Sub API block for a bounded,
+    server-side period for at least one message instead, occupying the worker slot for that
+    duration. In deferrable mode the operator always waits for at least one message no matter how
+    ``return_immediately`` is set:
+    :class:`~airflow.providers.google.cloud.triggers.pubsub.PubsubPullTrigger` re-pulls every
+    ``poll_interval`` until messages arrive — nothing in the operator bounds that wait — and
+    ``return_immediately`` only controls whether each individual pull long-polls. For the
+    poke-based equivalent of this waiting behavior, see
+    :class:`~airflow.providers.google.cloud.sensors.pubsub.PubSubPullSensor`.
 
     .. seealso::
         For more information on how to use this operator and the PubSubPullSensor, take a look at the guide:
@@ -751,12 +816,19 @@ class PubSubPullOperator(GoogleCloudBaseOperator):
     :param deferrable: If True, run the task in the deferrable mode.
     :param poll_interval: Time (seconds) to wait between two consecutive calls to check the job.
         The default is 300 seconds.
+    :param return_immediately: Defaults to True, which uses the deprecated Pub/Sub
+        ``returnImmediately`` Pull option and can return zero messages even if there are
+        messages in the backlog. If set to False, the system will instead wait (for a bounded
+        amount of time) until at least one message is available, rather than returning no
+        messages. The default will change to False in the first Google provider major release
+        after March 31, 2027.
     """
 
     template_fields: Sequence[str] = (
         "project_id",
         "subscription",
         "impersonation_chain",
+        "gcp_conn_id",
     )
 
     def __init__(
@@ -771,6 +843,7 @@ class PubSubPullOperator(GoogleCloudBaseOperator):
         impersonation_chain: str | Sequence[str] | None = None,
         deferrable: bool = conf.getboolean("operators", "default_deferrable", fallback=False),
         poll_interval: int = 300,
+        return_immediately: bool | None = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
@@ -783,6 +856,14 @@ class PubSubPullOperator(GoogleCloudBaseOperator):
         self.impersonation_chain = impersonation_chain
         self.deferrable = deferrable
         self.poll_interval = poll_interval
+        if return_immediately is None:
+            warnings.warn(
+                PUBSUB_RETURN_IMMEDIATELY_DEPRECATION_MESSAGE,
+                AirflowProviderDeprecationWarning,
+                stacklevel=2,
+            )
+            return_immediately = True
+        self.return_immediately = return_immediately
 
     def execute(self, context: Context) -> list:
         if self.deferrable:
@@ -795,6 +876,7 @@ class PubSubPullOperator(GoogleCloudBaseOperator):
                     gcp_conn_id=self.gcp_conn_id,
                     poke_interval=self.poll_interval,
                     impersonation_chain=self.impersonation_chain,
+                    return_immediately=self.return_immediately,
                 ),
                 method_name=GOOGLE_DEFAULT_DEFERRABLE_METHOD_NAME,
             )
@@ -807,7 +889,7 @@ class PubSubPullOperator(GoogleCloudBaseOperator):
             project_id=self.project_id,
             subscription=self.subscription,
             max_messages=self.max_messages,
-            return_immediately=True,
+            return_immediately=self.return_immediately,
         )
 
         handle_messages = self.messages_callback or self._default_message_callback
@@ -828,11 +910,21 @@ class PubSubPullOperator(GoogleCloudBaseOperator):
         if event["status"] == "success":
             self.log.info("Sensor pulls messages: %s", event["message"])
             messages_callback = self.messages_callback or self._default_message_callback
-            _return_value = messages_callback(event["message"], context)
+            received_messages = self._convert_to_received_messages(event["message"])
+            _return_value = messages_callback(received_messages, context)
             return _return_value
 
         self.log.info("Sensor failed: %s", event["message"])
         raise AirflowException(event["message"])
+
+    def _convert_to_received_messages(self, messages: Any) -> list[ReceivedMessage]:
+        try:
+            received_messages = [pubsub_v1.types.ReceivedMessage(msg) for msg in messages]
+            return received_messages
+        except Exception as e:
+            raise PubSubMessageTransformException(
+                f"Error converting triggerer event message back to received message format: {e}"
+            ) from e
 
     def _default_message_callback(
         self,
@@ -853,3 +945,13 @@ class PubSubPullOperator(GoogleCloudBaseOperator):
         messages_json = [ReceivedMessage.to_dict(m) for m in pulled_messages]
 
         return messages_json
+
+    def get_openlineage_facets_on_complete(self, _) -> OperatorLineage:
+        from airflow.providers.common.compat.openlineage.facet import Dataset
+        from airflow.providers.openlineage.extractors import OperatorLineage
+
+        output_dataset = [
+            Dataset(namespace="pubsub", name=f"subscription:{self.project_id}:{self.subscription}")
+        ]
+
+        return OperatorLineage(outputs=output_dataset)

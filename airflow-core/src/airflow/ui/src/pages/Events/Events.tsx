@@ -16,31 +16,44 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { Box, ButtonGroup, Code, Flex, Heading, IconButton, useDisclosure } from "@chakra-ui/react";
+import { Code, useDisclosure } from "@chakra-ui/react";
 import type { ColumnDef } from "@tanstack/react-table";
+import dayjs from "dayjs";
 import { useTranslation } from "react-i18next";
-import { MdCompress, MdExpand } from "react-icons/md";
-import { useParams } from "react-router-dom";
+import { useParams, useSearchParams } from "react-router-dom";
 
 import { useEventLogServiceGetEventLogs } from "openapi/queries";
 import type { EventLogResponse } from "openapi/requests/types.gen";
+
 import { DataTable } from "src/components/DataTable";
+import type { DataTableFeatures } from "src/components/DataTable/features";
 import { useTableURLState } from "src/components/DataTable/useTableUrlState";
 import { ErrorAlert } from "src/components/ErrorAlert";
+import { ExpandCollapseButtons } from "src/components/ExpandCollapseButtons";
 import RenderedJsonField from "src/components/RenderedJsonField";
+import { TeamName } from "src/components/TeamName";
 import Time from "src/components/Time";
+
+import { SearchParamsKeys, type SearchParamsKeysType } from "src/constants/searchParams";
+import { useAdvancedSearchArg } from "src/hooks/useAdvancedSearch";
+import { useTaskInstanceCoordinates } from "src/hooks/useTaskInstanceCoordinates";
+import { useConfig } from "src/queries/useConfig";
+import { useDocumentTitle } from "src/utils";
+
+import { EventsFilters } from "./EventsFilters";
 
 type EventsColumn = {
   dagId?: string;
+  multiTeam: boolean;
   open?: boolean;
   runId?: string;
   taskId?: string;
 };
 
 const eventsColumn = (
-  { dagId, open, runId, taskId }: EventsColumn,
+  { dagId, multiTeam, open, runId, taskId }: EventsColumn,
   translate: (key: string) => string,
-): Array<ColumnDef<EventLogResponse>> => [
+): Array<ColumnDef<DataTableFeatures, EventLogResponse>> => [
   {
     accessorKey: "when",
     cell: ({ row: { original } }) => <Time datetime={original.when} />,
@@ -60,12 +73,28 @@ const eventsColumn = (
   },
   {
     accessorKey: "owner",
+    cell: ({ row: { original } }) => original.owner_display_name,
     enableSorting: true,
     header: translate("auditLog.columns.user"),
     meta: {
       skeletonWidth: 10,
     },
   },
+  ...(multiTeam
+    ? [
+        {
+          accessorKey: "team_name",
+          cell: ({ row: { original } }: { row: { original: EventLogResponse } }) => (
+            <TeamName teamName={original.team_name} />
+          ),
+          enableSorting: false,
+          header: translate("common:dagDetails.team"),
+          meta: {
+            skeletonWidth: 10,
+          },
+        },
+      ]
+    : []),
   {
     accessorKey: "extra",
     cell: ({ row: { original } }) => {
@@ -73,7 +102,7 @@ const eventsColumn = (
         try {
           const parsed = JSON.parse(original.extra) as Record<string, unknown>;
 
-          return <RenderedJsonField content={parsed} jsonProps={{ collapsed: !open }} />;
+          return <RenderedJsonField collapsed={!open} content={parsed} />;
         } catch {
           return <Code>{original.extra}</Code>;
         }
@@ -141,69 +170,141 @@ const eventsColumn = (
   },
 ];
 
+const {
+  AFTER: AFTER_PARAM,
+  BEFORE: BEFORE_PARAM,
+  DAG_ID: DAG_ID_PARAM,
+  EVENT_TYPE: EVENT_TYPE_PARAM,
+  MAP_INDEX: MAP_INDEX_PARAM,
+  RUN_ID: RUN_ID_PARAM,
+  TASK_ID: TASK_ID_PARAM,
+  TEAMS: TEAMS_PARAM,
+  TRY_NUMBER: TRY_NUMBER_PARAM,
+  USER: USER_PARAM,
+}: SearchParamsKeysType = SearchParamsKeys;
+
 export const Events = () => {
-  const { t: translate } = useTranslation("browse");
+  const { t: translate } = useTranslation(["browse", "common"]);
   const { dagId, runId, taskId } = useParams();
+  const coordinates = useTaskInstanceCoordinates();
+  const regional = taskId !== undefined && coordinates.regionId !== undefined;
+  const multiTeamEnabled = Boolean(useConfig("multi_team"));
+
+  // Only the standalone audit-log page owns the tab title; nested tabs inherit their parent page's title.
+  useDocumentTitle(dagId === undefined ? translate("common:browse.auditLog") : undefined);
+
+  const [searchParams] = useSearchParams();
   const { setTableURLState, tableURLState } = useTableURLState();
   const { pagination, sorting } = tableURLState;
   const [sort] = sorting;
   const { onClose, onOpen, open } = useDisclosure();
 
-  const orderBy = sort ? [`${sort.desc ? "-" : ""}${sort.id}`] : ["-when"];
+  const afterFilter = searchParams.get(AFTER_PARAM);
+  const beforeFilter = searchParams.get(BEFORE_PARAM);
+  const dagIdFilter = searchParams.get(DAG_ID_PARAM);
+  const eventTypeFilter = searchParams.get(EVENT_TYPE_PARAM);
+  const mapIndexFilter = searchParams.get(MAP_INDEX_PARAM);
+  const runIdFilter = searchParams.get(RUN_ID_PARAM);
+  const taskIdFilter = searchParams.get(TASK_ID_PARAM);
+  const tryNumberFilter = searchParams.get(TRY_NUMBER_PARAM);
+  const userFilter = searchParams.get(USER_PARAM);
+  const teams = searchParams.getAll(TEAMS_PARAM);
 
-  const { data, error, isFetching, isLoading } = useEventLogServiceGetEventLogs(
+  const orderBy = sort ? [`${sort.desc ? "-" : ""}${sort.id}`] : ["-when"];
+  // Convert string filters to appropriate types for API
+  const mapIndexNumber = mapIndexFilter === null ? undefined : parseInt(mapIndexFilter, 10);
+  const tryNumberNumber = tryNumberFilter === null ? undefined : parseInt(tryNumberFilter, 10);
+  // Handle date conversion - ensure valid ISO strings
+  const afterDate = afterFilter !== null && dayjs(afterFilter).isValid() ? afterFilter : undefined;
+  const beforeDate = beforeFilter !== null && dayjs(beforeFilter).isValid() ? beforeFilter : undefined;
+
+  const dagIdArg = useAdvancedSearchArg({
+    patternApiKey: "dagIdPattern",
+    prefixApiKey: "dagIdPrefixPattern",
+    storageKey: DAG_ID_PARAM,
+    value: dagIdFilter,
+  });
+  const eventArg = useAdvancedSearchArg({
+    patternApiKey: "eventPattern",
+    prefixApiKey: "eventPrefixPattern",
+    storageKey: EVENT_TYPE_PARAM,
+    value: eventTypeFilter,
+  });
+  const ownerArg = useAdvancedSearchArg({
+    patternApiKey: "ownerDisplayNamePattern",
+    prefixApiKey: "ownerDisplayNamePrefixPattern",
+    storageKey: USER_PARAM,
+    value: userFilter,
+  });
+  const runIdArg = useAdvancedSearchArg({
+    patternApiKey: "runIdPattern",
+    prefixApiKey: "runIdPrefixPattern",
+    storageKey: RUN_ID_PARAM,
+    value: runIdFilter,
+  });
+  const taskIdArg = useAdvancedSearchArg({
+    patternApiKey: "taskIdPattern",
+    prefixApiKey: "taskIdPrefixPattern",
+    storageKey: TASK_ID_PARAM,
+    value: taskIdFilter,
+  });
+
+  const { data, error, isLoading } = useEventLogServiceGetEventLogs(
     {
-      dagId,
+      after: afterDate,
+      before: beforeDate,
+      // Use exact match for URL params (dag/run/task context)
+      dagId: dagId ?? undefined,
+      // Use pattern search for filter inputs (partial matching)
+      ...dagIdArg,
+      ...eventArg,
       limit: pagination.pageSize,
+      // A loop pass shares its public map index with every other pass, so its coordinates select it.
+      mapIndex: regional ? undefined : mapIndexNumber,
       offset: pagination.pageIndex * pagination.pageSize,
       orderBy,
-      runId,
-      taskId,
+      ...ownerArg,
+      regionId: regional ? coordinates.regionId : undefined,
+      regionIndex: regional ? coordinates.regionIndex : undefined,
+      runId: runId ?? undefined,
+      ...runIdArg,
+      taskId: taskId ?? undefined,
+      ...taskIdArg,
+      teams: teams.length > 0 ? teams : undefined,
+      tryNumber: tryNumberNumber,
     },
     undefined,
-    { enabled: !isNaN(pagination.pageSize) },
   );
 
+  const eventLogs = data?.event_logs ?? [];
+  const columns = eventsColumn({ dagId, multiTeam: multiTeamEnabled, open, runId, taskId }, translate);
+
   return (
-    <Box>
-      <Flex alignItems="center" justifyContent="space-between">
-        {dagId === undefined && runId === undefined && taskId === undefined ? (
-          <Heading size="md">{translate("auditLog.title")}</Heading>
-        ) : undefined}
-        <ButtonGroup attached mt="1" size="sm" variant="surface">
-          <IconButton
-            aria-label={translate("auditLog.actions.expandAllExtra")}
-            onClick={onOpen}
-            size="sm"
-            title={translate("auditLog.actions.expandAllExtra")}
-            variant="surface"
-          >
-            <MdExpand />
-          </IconButton>
-          <IconButton
-            aria-label={translate("auditLog.actions.collapseAllExtra")}
-            onClick={onClose}
-            size="sm"
-            title={translate("auditLog.actions.collapseAllExtra")}
-            variant="surface"
-          >
-            <MdCompress />
-          </IconButton>
-        </ButtonGroup>
-      </Flex>
+    <>
       <ErrorAlert error={error} />
       <DataTable
-        columns={eventsColumn({ dagId, open, runId, taskId }, translate)}
-        data={data ? data.event_logs : []}
+        columns={columns}
+        data={eventLogs}
         displayMode="table"
+        filterActions={<EventsFilters urlDagId={dagId} urlRunId={runId} urlTaskId={taskId} />}
         initialState={tableURLState}
-        isFetching={isFetching}
         isLoading={isLoading}
-        modelName={translate("auditLog.columns.event")}
+        modelName="common:event"
         onStateChange={setTableURLState}
+        presentationActions={
+          eventLogs.length > 0 ? (
+            <ExpandCollapseButtons
+              collapseLabel={translate("common:collapseAllExtra")}
+              expandLabel={translate("common:expandAllExtra")}
+              isExpanded={open}
+              onCollapse={onClose}
+              onExpand={onOpen}
+            />
+          ) : undefined
+        }
         skeletonCount={undefined}
-        total={data ? data.total_entries : 0}
+        total={data?.total_entries ?? 0}
       />
-    </Box>
+    </>
   );
 };

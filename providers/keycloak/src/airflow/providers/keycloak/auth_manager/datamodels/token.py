@@ -17,9 +17,16 @@
 # under the License.
 from __future__ import annotations
 
-from pydantic import Field
+from typing import Annotated, Literal
+
+from pydantic import Field, RootModel, model_validator
 
 from airflow.api_fastapi.core_api.base import BaseModel, StrictBaseModel
+from airflow.providers.keycloak.auth_manager.services.token import (
+    create_client_credentials_token,
+    create_jwt_federated_token,
+    create_token_for,
+)
 
 
 class TokenResponse(BaseModel):
@@ -28,8 +35,66 @@ class TokenResponse(BaseModel):
     access_token: str
 
 
-class TokenBody(StrictBaseModel):
-    """Token serializer for post bodies."""
+class TokenPasswordBody(StrictBaseModel):
+    """Password grant token serializer for post bodies."""
 
+    grant_type: Literal["password"] = "password"
     username: str = Field()
     password: str = Field()
+
+    def create_token(self, expiration_time_in_seconds: int) -> str:
+        """Create token using password grant."""
+        return create_token_for(
+            self.username, self.password, expiration_time_in_seconds=expiration_time_in_seconds
+        )
+
+
+class TokenClientCredentialsBody(StrictBaseModel):
+    """Client credentials grant token serializer for post bodies."""
+
+    grant_type: Literal["client_credentials"]
+    client_id: str = Field()
+    client_secret: str = Field()
+
+    def create_token(self, expiration_time_in_seconds: int) -> str:
+        """Create token using client credentials grant."""
+        return create_client_credentials_token(
+            self.client_id, self.client_secret, expiration_time_in_seconds=expiration_time_in_seconds
+        )
+
+
+class TokenJwtFederatedBody(StrictBaseModel):
+    """
+    JWT-bearer grant token serializer for post bodies.
+
+    Accepts a Keycloak access token obtained via any Keycloak-native authentication
+    method (e.g. a client federated to an external OIDC identity provider) instead of
+    Airflow re-authenticating to Keycloak itself.
+    """
+
+    grant_type: Literal["urn:ietf:params:oauth:grant-type:jwt-bearer"]
+    assertion: str = Field()
+
+    def create_token(self, expiration_time_in_seconds: int) -> str:
+        """Create token by validating a pre-obtained Keycloak assertion."""
+        return create_jwt_federated_token(
+            self.assertion, expiration_time_in_seconds=expiration_time_in_seconds
+        )
+
+
+TokenUnion = Annotated[
+    TokenPasswordBody | TokenClientCredentialsBody | TokenJwtFederatedBody,
+    Field(discriminator="grant_type"),
+]
+
+
+class TokenBody(RootModel[TokenUnion]):
+    """Token request body."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def default_grant_type(cls, data):
+        """Add default grant_type for discrimination."""
+        if "grant_type" not in data:
+            data["grant_type"] = "password"
+        return data

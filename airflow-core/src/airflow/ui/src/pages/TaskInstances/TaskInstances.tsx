@@ -16,57 +16,120 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { Flex, Link } from "@chakra-ui/react";
+import { Flex } from "@chakra-ui/react";
 import type { ColumnDef } from "@tanstack/react-table";
 import type { TFunction } from "i18next";
-import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Link as RouterLink, useParams, useSearchParams } from "react-router-dom";
+import { useParams, useSearchParams } from "react-router-dom";
 
 import { useTaskInstanceServiceGetTaskInstances } from "openapi/queries";
 import type { TaskInstanceResponse } from "openapi/requests/types.gen";
+
+import { RouterLink, ActionBar } from "src/system-components";
+
 import { ClearTaskInstanceButton } from "src/components/Clear";
 import { DagVersion } from "src/components/DagVersion";
 import { DataTable } from "src/components/DataTable";
+import type { DataTableFeatures } from "src/components/DataTable/features";
+import {
+  SelectionHeaderCheckbox,
+  SelectionProvider,
+  SelectionRowCheckbox,
+  useRowSelection,
+  type GetColumnsParams,
+} from "src/components/DataTable/useRowSelection";
 import { useTableURLState } from "src/components/DataTable/useTableUrlState";
+import { DurationCell } from "src/components/DurationCell";
 import { ErrorAlert } from "src/components/ErrorAlert";
 import { MarkTaskInstanceAsButton } from "src/components/MarkAs";
+import { PluginActions } from "src/components/PluginActions";
+import { PluginActionsProvider } from "src/components/PluginActions/PluginActionsContext";
 import { StateBadge } from "src/components/StateBadge";
+import { TeamName } from "src/components/TeamName";
 import Time from "src/components/Time";
 import { TruncatedText } from "src/components/TruncatedText";
+
 import { SearchParamsKeys, type SearchParamsKeysType } from "src/constants/searchParams";
-import { getDuration, useAutoRefresh, isStatePending } from "src/utils";
+import { useAdvancedSearchArg } from "src/hooks/useAdvancedSearch";
+import { usePluginActions } from "src/hooks/usePluginActions";
+import { useConfig } from "src/queries/useConfig";
+import { useLoopGroupIds } from "src/queries/useIsLoopGroup";
+import { formatNumber, useAutoRefresh, isStatePending, useDocumentTitle } from "src/utils";
 import { getTaskInstanceLink } from "src/utils/links";
 
+import BulkClearTaskInstancesButton from "./BulkClearTaskInstancesButton";
+import BulkDeleteTaskInstancesButton from "./BulkDeleteTaskInstancesButton";
+import BulkMarkTaskInstancesAsButton from "./BulkMarkTaskInstancesAsButton";
 import DeleteTaskInstanceButton from "./DeleteTaskInstanceButton";
+import TaskInstanceNoteButton from "./TaskInstanceNoteButton";
 import { TaskInstancesFilter } from "./TaskInstancesFilter";
 
 type TaskInstanceRow = { row: { original: TaskInstanceResponse } };
 
+// Matches the identifier the bulk task-instance endpoint echoes back in its
+// ``success`` / ``errors`` lists, so the bulk response can deselect rows directly.
+const getRowKey = (ti: TaskInstanceResponse) =>
+  ti.region_id === undefined ? `${ti.dag_id}.${ti.dag_run_id}.${ti.task_id}[${ti.map_index}]` : ti.id;
+
 const {
+  DAG_ID_PATTERN: DAG_ID_PATTERN_PARAM,
+  DAG_VERSION: DAG_VERSION_PARAM,
+  DURATION_GTE: DURATION_GTE_PARAM,
+  DURATION_LTE: DURATION_LTE_PARAM,
   END_DATE: END_DATE_PARAM,
+  LOGICAL_DATE_GTE: LOGICAL_DATE_GTE_PARAM,
+  LOGICAL_DATE_LTE: LOGICAL_DATE_LTE_PARAM,
+  MAP_INDEX: MAP_INDEX_PARAM,
   NAME_PATTERN: NAME_PATTERN_PARAM,
-  POOL: POOL_PARAM,
+  OPERATOR_NAME_PATTERN: OPERATOR_NAME_PATTERN_PARAM,
+  POOL_NAME_PATTERN: POOL_NAME_PATTERN_PARAM,
+  QUEUE_NAME_PATTERN: QUEUE_NAME_PATTERN_PARAM,
+  RENDERED_MAP_INDEX: RENDERED_MAP_INDEX_PARAM,
+  RUN_AFTER_GTE: RUN_AFTER_GTE_PARAM,
+  RUN_AFTER_LTE: RUN_AFTER_LTE_PARAM,
+  RUN_ID_PATTERN: RUN_ID_PATTERN_PARAM,
   START_DATE: START_DATE_PARAM,
-  STATE: STATE_PARAM,
+  TASK_STATE: STATE_PARAM,
+  TEAMS: TEAMS_PARAM,
+  TRY_NUMBER: TRY_NUMBER_PARAM,
 }: SearchParamsKeysType = SearchParamsKeys;
+
+type ColumnProps = {
+  readonly dagId?: string;
+  readonly hasLoopIteration: boolean;
+  readonly runId?: string;
+  readonly taskId?: string;
+  readonly translate: TFunction;
+};
 
 const taskInstanceColumns = ({
   dagId,
+  hasLoopIteration,
+  multiTeam,
   runId,
   taskId,
   translate,
-}: {
-  dagId?: string;
-  runId?: string;
-  taskId?: string;
-  translate: TFunction;
-}): Array<ColumnDef<TaskInstanceResponse>> => [
+}: ColumnProps & GetColumnsParams): Array<ColumnDef<DataTableFeatures, TaskInstanceResponse>> => [
+  {
+    accessorKey: "select",
+    cell: ({ row }) => <SelectionRowCheckbox rowKey={getRowKey(row.original)} />,
+    enableHiding: false,
+    enableSorting: false,
+    header: () => <SelectionHeaderCheckbox />,
+    meta: {
+      skeletonWidth: 10,
+    },
+  },
   ...(Boolean(dagId)
     ? []
     : [
         {
           accessorKey: "dag_display_name",
+          cell: ({ row: { original } }: TaskInstanceRow) => (
+            <RouterLink to={`/dags/${original.dag_id}`}>
+              <TruncatedText text={original.dag_display_name} />
+            </RouterLink>
+          ),
           enableSorting: false,
           header: translate("dagId"),
         },
@@ -76,18 +139,25 @@ const taskInstanceColumns = ({
     : [
         {
           accessorKey: "run_after",
-          // If we don't show the taskId column, make the dag run a link to the task instance
           cell: ({ row: { original } }: TaskInstanceRow) =>
             Boolean(taskId) ? (
-              <Link asChild color="fg.info" fontWeight="bold">
-                <RouterLink to={getTaskInstanceLink(original)}>
-                  <Time datetime={original.run_after} />
-                </RouterLink>
-              </Link>
+              <RouterLink fontWeight="bold" to={getTaskInstanceLink(original)}>
+                <Time datetime={original.run_after} />
+              </RouterLink>
             ) : (
               <Time datetime={original.run_after} />
             ),
           header: translate("dagRun_one"),
+        },
+        {
+          accessorKey: "dag_run_id",
+          cell: ({ row: { original } }: TaskInstanceRow) => (
+            <RouterLink to={`/dags/${original.dag_id}/runs/${original.dag_run_id}`}>
+              <TruncatedText text={original.dag_run_id} />
+            </RouterLink>
+          ),
+          enableSorting: false,
+          header: translate("dagRunId"),
         },
       ]),
   ...(Boolean(taskId)
@@ -96,11 +166,9 @@ const taskInstanceColumns = ({
         {
           accessorKey: "task_display_name",
           cell: ({ row: { original } }: TaskInstanceRow) => (
-            <Link asChild color="fg.info" fontWeight="bold">
-              <RouterLink to={getTaskInstanceLink(original)}>
-                <TruncatedText text={original.task_display_name} />
-              </RouterLink>
-            </Link>
+            <RouterLink fontWeight="bold" to={getTaskInstanceLink(original)}>
+              <TruncatedText text={original.task_display_name} />
+            </RouterLink>
           ),
           enableSorting: false,
           header: translate("taskId"),
@@ -108,8 +176,38 @@ const taskInstanceColumns = ({
       ]),
   {
     accessorKey: "rendered_map_index",
+    // Map index remains visible before a mapped task instance starts.
+    cell: ({ row: { original } }) =>
+      original.map_index >= 0 ? (
+        <RouterLink fontWeight="bold" to={getTaskInstanceLink(original)}>
+          {original.rendered_map_index ?? original.map_index}
+        </RouterLink>
+      ) : (
+        original.rendered_map_index
+      ),
     header: translate("mapIndex"),
   },
+  ...(hasLoopIteration
+    ? [
+        {
+          accessorKey: "loop_iteration.loop_id",
+          cell: ({ row: { original } }: TaskInstanceRow) => original.loop_iteration?.loop_id,
+          // The endpoint has no sort for the loop a row belongs to, only for the pass within it.
+          enableSorting: false,
+          header: translate("common:filters.loop"),
+          id: "loop",
+        },
+        {
+          accessorKey: "loop_iteration",
+          cell: ({ row: { original } }: TaskInstanceRow) => original.loop_iteration?.iteration,
+          // The endpoint has no sort for the pass: a row's own region index is its map slot
+          // once a mapped task runs inside a loop, and the enclosing pass is an ancestry walk
+          // rather than a column.
+          enableSorting: false,
+          header: translate("taskInstance.iteration"),
+        },
+      ]
+    : []),
   {
     accessorKey: "state",
     cell: ({
@@ -123,15 +221,23 @@ const taskInstanceColumns = ({
     ),
     header: () => translate("state"),
   },
+  ...(multiTeam
+    ? [
+        {
+          accessorKey: "team_name",
+          cell: ({ row: { original } }: TaskInstanceRow) => <TeamName teamName={original.team_name} />,
+          enableSorting: false,
+          header: translate("dagDetails.team"),
+        },
+      ]
+    : []),
   {
     accessorKey: "start_date",
     cell: ({ row: { original } }) =>
       Boolean(taskId) && Boolean(runId) ? (
-        <Link asChild color="fg.info" fontWeight="bold">
-          <RouterLink to={getTaskInstanceLink(original)}>
-            <Time datetime={original.start_date} />
-          </RouterLink>
-        </Link>
+        <RouterLink fontWeight="bold" to={getTaskInstanceLink(original)}>
+          <Time datetime={original.start_date} />
+        </RouterLink>
       ) : (
         <Time datetime={original.start_date} />
       ),
@@ -153,13 +259,28 @@ const taskInstanceColumns = ({
     header: translate("taskInstance.pool"),
   },
   {
-    accessorKey: "operator",
+    accessorKey: "queue",
+    enableSorting: false,
+    header: translate("taskInstance.queue"),
+  },
+  {
+    accessorKey: "executor",
+    enableSorting: false,
+    header: translate("taskInstance.executor"),
+  },
+  {
+    accessorKey: "hostname",
+    enableSorting: false,
+    header: translate("taskInstance.hostname"),
+  },
+  {
+    accessorKey: "operator_name",
     enableSorting: false,
     header: translate("task.operator"),
   },
   {
-    cell: ({ row: { original } }) =>
-      Boolean(original.start_date) ? getDuration(original.start_date, original.end_date) : "",
+    accessorKey: "duration",
+    cell: ({ row: { original } }) => <DurationCell duration={original.duration} />,
     header: translate("duration"),
   },
   {
@@ -172,11 +293,14 @@ const taskInstanceColumns = ({
     accessorKey: "actions",
     cell: ({ row }) => (
       <Flex justifyContent="end">
-        <ClearTaskInstanceButton taskInstance={row.original} withText={false} />
-        <MarkTaskInstanceAsButton taskInstance={row.original} withText={false} />
-        <DeleteTaskInstanceButton taskInstance={row.original} withText={false} />
+        <TaskInstanceNoteButton taskInstance={row.original} />
+        <ClearTaskInstanceButton taskInstance={row.original} />
+        <MarkTaskInstanceAsButton taskInstance={row.original} />
+        <DeleteTaskInstanceButton taskInstance={row.original} />
+        <PluginActions entity={{ destination: "task_instance", taskInstance: row.original }} />
       </Flex>
     ),
+    enableHiding: false,
     enableSorting: false,
     header: "",
     meta: {
@@ -186,70 +310,222 @@ const taskInstanceColumns = ({
 ];
 
 export const TaskInstances = () => {
-  const { t: translate } = useTranslation();
+  const { i18n, t: translate } = useTranslation();
   const { dagId, groupId, runId, taskId } = useParams();
+  const loopsHere = useLoopGroupIds(groupId ?? taskId);
+
+  // Only the standalone list page owns the tab title; nested tabs inherit their parent page's title.
+  useDocumentTitle(dagId === undefined ? translate("common:taskInstance_other") : undefined);
+
   const [searchParams] = useSearchParams();
-  const { setTableURLState, tableURLState } = useTableURLState();
-  const { pagination, sorting } = tableURLState;
+  const multiTeamEnabled = Boolean(useConfig("multi_team"));
+
+  const { setTableURLState, tableURLState } = useTableURLState({
+    columnVisibility: {
+      dag_run_id: false,
+      dag_version: false,
+      end_date: false,
+      executor: false,
+      hostname: false,
+      pool: false,
+      queue: false,
+    },
+  });
+  const { cursor, pagination, sorting } = tableURLState;
   const [sort] = sorting;
-  const orderBy = sort ? [`${sort.desc ? "-" : ""}${sort.id}`] : ["-start_date", "-run_after"];
+  const orderBy = sort ? [`${sort.desc ? "-" : ""}${sort.id}`] : ["-id"];
 
   const filteredState = searchParams.getAll(STATE_PARAM);
+  const filteredDagVersion = searchParams.get(DAG_VERSION_PARAM);
+  const durationGte = searchParams.get(DURATION_GTE_PARAM);
+  const durationLte = searchParams.get(DURATION_LTE_PARAM);
+  const logicalDateGte = searchParams.get(LOGICAL_DATE_GTE_PARAM);
+  const logicalDateLte = searchParams.get(LOGICAL_DATE_LTE_PARAM);
+  const runAfterGte = searchParams.get(RUN_AFTER_GTE_PARAM);
+  const runAfterLte = searchParams.get(RUN_AFTER_LTE_PARAM);
+  const tryNumberFilter = searchParams.get(TRY_NUMBER_PARAM);
+  const mapIndexFilter = searchParams.get(MAP_INDEX_PARAM);
+  const loopFilter = searchParams.get(SearchParamsKeys.LOOP_ID);
+  // The filter now survives navigation, so a loop carried in from elsewhere is ignored unless
+  // this page is actually inside it. A loop lives in one run, and the endpoint rejects the
+  // filter without one, so the cross-run Task page drops it rather than asking for a 400.
+  const loopInScope = loopFilter !== null && runId !== undefined && loopsHere.includes(loopFilter);
+  const iterationFilter = searchParams.get(SearchParamsKeys.ITERATION);
+  const parsedIteration = iterationFilter === null ? Number.NaN : Number.parseInt(iterationFilter, 10);
   const startDate = searchParams.get(START_DATE_PARAM);
   const endDate = searchParams.get(END_DATE_PARAM);
-  const pool = searchParams.getAll(POOL_PARAM);
+  const poolNamePattern = searchParams.get(POOL_NAME_PATTERN_PARAM);
+  const queueNamePattern = searchParams.get(QUEUE_NAME_PATTERN_PARAM);
+  const operatorNamePattern = searchParams.get(OPERATOR_NAME_PATTERN_PARAM);
+  const renderedMapIndexFilter = searchParams.get(RENDERED_MAP_INDEX_PARAM);
+  const filteredDagIdPattern = searchParams.get(DAG_ID_PATTERN_PARAM);
+  const filteredRunId = searchParams.get(RUN_ID_PATTERN_PARAM);
   const hasFilteredState = filteredState.length > 0;
-  const hasFilteredPool = pool.length > 0;
-
-  const [taskDisplayNamePattern, setTaskDisplayNamePattern] = useState(
-    searchParams.get(NAME_PATTERN_PARAM) ?? undefined,
-  );
+  const taskDisplayNamePattern = searchParams.get(NAME_PATTERN_PARAM);
+  const teams = searchParams.getAll(TEAMS_PARAM);
 
   const refetchInterval = useAutoRefresh({});
 
+  const dagIdPatternArg = useAdvancedSearchArg({
+    patternApiKey: "dagIdPattern",
+    prefixApiKey: "dagIdPrefixPattern",
+    storageKey: DAG_ID_PATTERN_PARAM,
+    value: filteredDagIdPattern,
+  });
+  const runIdPatternArg = useAdvancedSearchArg({
+    patternApiKey: "runIdPattern",
+    prefixApiKey: "runIdPrefixPattern",
+    storageKey: RUN_ID_PATTERN_PARAM,
+    value: filteredRunId,
+  });
+  const taskDisplayNameArg = useAdvancedSearchArg({
+    patternApiKey: "taskDisplayNamePattern",
+    prefixApiKey: "taskDisplayNamePrefixPattern",
+    storageKey: NAME_PATTERN_PARAM,
+    value: taskDisplayNamePattern,
+  });
+  const operatorNameArg = useAdvancedSearchArg({
+    patternApiKey: "operatorNamePattern",
+    prefixApiKey: "operatorNamePrefixPattern",
+    storageKey: OPERATOR_NAME_PATTERN_PARAM,
+    value: operatorNamePattern,
+  });
+  const poolNameArg = useAdvancedSearchArg({
+    patternApiKey: "poolNamePattern",
+    prefixApiKey: "poolNamePrefixPattern",
+    storageKey: POOL_NAME_PATTERN_PARAM,
+    value: poolNamePattern,
+  });
+  const queueNameArg = useAdvancedSearchArg({
+    patternApiKey: "queueNamePattern",
+    prefixApiKey: "queueNamePrefixPattern",
+    storageKey: QUEUE_NAME_PATTERN_PARAM,
+    value: queueNamePattern,
+  });
+  const renderedMapIndexArg = useAdvancedSearchArg({
+    patternApiKey: "renderedMapIndexPattern",
+    prefixApiKey: "renderedMapIndexPrefixPattern",
+    storageKey: RENDERED_MAP_INDEX_PARAM,
+    value: renderedMapIndexFilter,
+  });
+
   const { data, error, isLoading } = useTaskInstanceServiceGetTaskInstances(
     {
+      cursor: cursor ?? "",
       dagId: dagId ?? "~",
+      ...dagIdPatternArg,
       dagRunId: runId ?? "~",
+      durationGte: durationGte !== null && durationGte !== "" ? Number(durationGte) : undefined,
+      durationLte: durationLte !== null && durationLte !== "" ? Number(durationLte) : undefined,
       endDateLte: endDate ?? undefined,
+      // The loop is named by the author; the server turns that into the regions behind it.
+      // A pass number is meaningless without the loop that counts it, and the endpoint rejects
+      // the pair outright, so a stale iteration left in the URL is dropped rather than sent.
+      iteration: loopInScope && Number.isInteger(parsedIteration) ? parsedIteration : undefined,
       limit: pagination.pageSize,
-      offset: pagination.pageIndex * pagination.pageSize,
+      logicalDateGte: logicalDateGte ?? undefined,
+      logicalDateLte: logicalDateLte ?? undefined,
+      loopId: loopInScope ? loopFilter : undefined,
+      mapIndex: mapIndexFilter !== null && mapIndexFilter !== "" ? [Number(mapIndexFilter)] : undefined,
+      runAfterGte: runAfterGte ?? undefined,
+      runAfterLte: runAfterLte ?? undefined,
+      ...operatorNameArg,
       orderBy,
-      pool: hasFilteredPool ? pool : undefined,
+      ...poolNameArg,
+      ...queueNameArg,
+      ...renderedMapIndexArg,
+      ...runIdPatternArg,
       startDateGte: startDate ?? undefined,
       state: hasFilteredState ? filteredState : undefined,
-      taskDisplayNamePattern: groupId ?? taskDisplayNamePattern ?? undefined,
+      ...taskDisplayNameArg,
+      taskGroupId: groupId ?? undefined,
       taskId: Boolean(groupId) ? undefined : taskId,
+      teams: teams.length > 0 ? teams : undefined,
+      tryNumber: tryNumberFilter !== null && tryNumberFilter !== "" ? [Number(tryNumberFilter)] : undefined,
+      versionNumber:
+        filteredDagVersion !== null && filteredDagVersion !== "" ? [Number(filteredDagVersion)] : undefined,
     },
     undefined,
     {
-      enabled: !isNaN(pagination.pageSize),
+      placeholderData: (prev) => prev,
       refetchInterval: (query) =>
         query.state.data?.task_instances.some((ti) => isStatePending(ti.state)) ? refetchInterval : false,
     },
   );
 
+  const nextCursor = data?.next_cursor ?? undefined;
+  const previousCursor = data?.previous_cursor ?? undefined;
+
+  const {
+    allRowsSelected,
+    clearSelections,
+    deselectKeys,
+    handleRowSelect,
+    handleSelectAll,
+    selectedItems: selectedTaskInstances,
+    selectedRows,
+  } = useRowSelection({
+    data: data?.task_instances,
+    getKey: getRowKey,
+  });
+
+  const pluginActions = usePluginActions("task_instance");
+
+  const columns = taskInstanceColumns({
+    dagId,
+    hasLoopIteration: (data?.task_instances ?? []).some(
+      (ti) => ti.loop_iteration !== null && ti.loop_iteration !== undefined,
+    ),
+    multiTeam: multiTeamEnabled,
+    runId,
+    taskId: Boolean(groupId) ? undefined : taskId,
+    translate,
+  });
+
   return (
-    <>
-      <TaskInstancesFilter
-        setTaskDisplayNamePattern={setTaskDisplayNamePattern}
-        taskDisplayNamePattern={taskDisplayNamePattern}
-      />
-      <DataTable
-        columns={taskInstanceColumns({
-          dagId,
-          runId,
-          taskId: Boolean(groupId) ? undefined : taskId,
-          translate,
-        })}
-        data={data?.task_instances ?? []}
-        errorMessage={<ErrorAlert error={error} />}
-        initialState={tableURLState}
-        isLoading={isLoading}
-        modelName={translate("common:taskInstance_other")}
-        onStateChange={setTableURLState}
-        total={data?.total_entries}
-      />
-    </>
+    <SelectionProvider
+      allRowsSelected={allRowsSelected}
+      onRowSelect={handleRowSelect}
+      onSelectAll={handleSelectAll}
+      selectedRows={selectedRows}
+    >
+      <PluginActionsProvider value={pluginActions}>
+        <DataTable
+          columns={columns}
+          data={data?.task_instances ?? []}
+          errorMessage={<ErrorAlert error={error} />}
+          filterActions={<TaskInstancesFilter />}
+          initialState={tableURLState}
+          isLoading={isLoading}
+          modelName="common:taskInstance"
+          nextCursor={nextCursor}
+          onStateChange={setTableURLState}
+          previousCursor={previousCursor}
+          total={data?.total_entries ?? 0}
+          totalEntriesLimit={data?.total_entries_limit ?? undefined}
+        />
+      </PluginActionsProvider>
+      <ActionBar.Root closeOnInteractOutside={false} open={Boolean(selectedRows.size)}>
+        <ActionBar.Content>
+          <ActionBar.SelectionTrigger>
+            {formatNumber(selectedRows.size, i18n.language)} {translate("selected")}
+          </ActionBar.SelectionTrigger>
+          <ActionBar.Separator />
+          <BulkClearTaskInstancesButton
+            clearSelections={clearSelections}
+            selectedTaskInstances={selectedTaskInstances}
+          />
+          <BulkMarkTaskInstancesAsButton
+            deselectKeys={deselectKeys}
+            selectedTaskInstances={selectedTaskInstances}
+          />
+          <BulkDeleteTaskInstancesButton
+            deselectKeys={deselectKeys}
+            selectedTaskInstances={selectedTaskInstances}
+          />
+          <ActionBar.CloseTrigger onClick={clearSelections} />
+        </ActionBar.Content>
+      </ActionBar.Root>
+    </SelectionProvider>
   );
 };

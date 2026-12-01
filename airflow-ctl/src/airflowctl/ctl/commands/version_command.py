@@ -16,23 +16,18 @@
 # under the License.
 from __future__ import annotations
 
-import sys
-
 import rich
 
 from airflowctl import __version__ as airflowctl_version
-from airflowctl.api.client import NEW_API_CLIENT, ClientKind, provide_api_client
+from airflowctl.api.client import ClientKind, get_client
 
 
-@provide_api_client(kind=ClientKind.CLI)
-def version_info(arg, api_client=NEW_API_CLIENT):
+def version_info(arg):
     """Get version information."""
     version_dict = {"airflowctl_version": airflowctl_version}
-    try:
-        version_response = api_client.version.get()
-        version_dict.update(version_response.model_dump())
-        rich.print(version_dict)
-    except Exception as e:
-        rich.print(f"[red]Error fetching version information: {e}[/red]")
-        rich.print(version_dict)
-        sys.exit(1)
+    if arg.remote:
+        api_environment = getattr(arg, "env", None) or "production"
+        with get_client(kind=ClientKind.NO_AUTH, api_environment=api_environment) as api_client:
+            version_response = api_client.version.get()
+            version_dict.update(version_response.model_dump())
+    rich.print(version_dict)

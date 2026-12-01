@@ -16,55 +16,65 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { Box, Heading, Link, VStack } from "@chakra-ui/react";
+import { VStack } from "@chakra-ui/react";
 import type { ColumnDef } from "@tanstack/react-table";
-import { useState } from "react";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
-import { useSearchParams, Link as RouterLink } from "react-router-dom";
-import { useSessionStorage } from "usehooks-ts";
+import { useSearchParams } from "react-router-dom";
 
-import { useAssetServiceGetAssets } from "openapi/queries";
+import { useAssetServiceGetAssetsUi } from "openapi/queries";
 import type { AssetResponse } from "openapi/requests/types.gen";
+
+import { RouterLink } from "src/system-components";
+
+import { CreateAssetEvent } from "src/pages/Asset/CreateAssetEvent";
+
+import { AliasesPopover, WatchersPopover } from "src/components/Assets/ListPopover";
 import { DataTable } from "src/components/DataTable";
+import type { DataTableFeatures } from "src/components/DataTable/features";
 import { useTableURLState } from "src/components/DataTable/useTableUrlState";
 import { ErrorAlert } from "src/components/ErrorAlert";
+import { FilterBar } from "src/components/FilterBar";
 import { SearchBar } from "src/components/SearchBar";
 import Time from "src/components/Time";
-import { SearchParamsKeys } from "src/constants/searchParams";
-import { CreateAssetEvent } from "src/pages/Asset/CreateAssetEvent";
+
+import { SearchParamsKeys, type SearchParamsKeysType } from "src/constants/searchParams";
+import { useAdvancedSearch, useAdvancedSearchArg } from "src/hooks/useAdvancedSearch";
+import { useDocumentTitle, useFiltersHandler, type FilterableSearchParamsKeys } from "src/utils";
 
 import { DependencyPopover } from "./DependencyPopover";
 
+const assetsFilterKeys: Array<FilterableSearchParamsKeys> = [
+  SearchParamsKeys.DAG_ID,
+  SearchParamsKeys.GROUP_PATTERN,
+  SearchParamsKeys.HAS_EVENTS,
+  SearchParamsKeys.LAST_ASSET_EVENT_TIMESTAMP_RANGE,
+];
+
 type AssetRow = { row: { original: AssetResponse } };
 
-const createColumns = (translate: (key: string) => string): Array<ColumnDef<AssetResponse>> => [
+const createColumns = (translate: TFunction): Array<ColumnDef<DataTableFeatures, AssetResponse>> => [
   {
     accessorKey: "name",
     cell: ({ row: { original } }: AssetRow) => (
-      <Link asChild color="fg.info" fontWeight="bold">
-        <RouterLink to={`/assets/${original.id}`}>{original.name}</RouterLink>
-      </Link>
+      <RouterLink fontWeight="bold" to={`/assets/${original.id}`}>
+        {original.name}
+      </RouterLink>
     ),
     header: () => translate("name"),
   },
   {
-    accessorKey: "last_asset_event",
+    accessorKey: "last_asset_event_timestamp",
     cell: ({ row: { original } }: AssetRow) => {
       const assetEvent = original.last_asset_event;
       const timestamp = assetEvent?.timestamp;
 
-      if (timestamp === null || timestamp === undefined) {
-        return undefined;
-      }
-
-      return <Time datetime={timestamp} />;
+      return timestamp === null || timestamp === undefined ? undefined : <Time datetime={timestamp} />;
     },
-    enableSorting: false,
     header: () => translate("lastAssetEvent"),
   },
   {
     accessorKey: "group",
-    enableSorting: false,
     header: () => translate("group"),
   },
   {
@@ -86,75 +96,136 @@ const createColumns = (translate: (key: string) => string): Array<ColumnDef<Asse
     header: () => translate("producingTasks"),
   },
   {
+    accessorKey: "consuming_tasks",
+    cell: ({ row: { original } }: AssetRow) =>
+      original.consuming_tasks.length ? (
+        <DependencyPopover dependencies={original.consuming_tasks} type="Task" />
+      ) : undefined,
+    enableSorting: false,
+    header: () => translate("consumingTasks"),
+  },
+  {
+    accessorKey: "aliases",
+    cell: ({ row: { original } }: AssetRow) =>
+      original.aliases.length ? <AliasesPopover aliases={original.aliases} /> : undefined,
+    enableSorting: false,
+    header: () => translate("aliases"),
+  },
+  {
+    accessorKey: "watchers",
+    cell: ({ row: { original } }: AssetRow) =>
+      original.watchers.length ? <WatchersPopover watchers={original.watchers} /> : undefined,
+    enableSorting: false,
+    header: () => translate("watchers"),
+  },
+  {
     accessorKey: "trigger",
-    cell: ({ row }) => <CreateAssetEvent asset={row.original} withText={false} />,
+    cell: ({ row }) => <CreateAssetEvent asset={row.original} />,
+    enableHiding: false,
     enableSorting: false,
     header: "",
   },
 ];
 
-const NAME_PATTERN_PARAM = SearchParamsKeys.NAME_PATTERN;
+const { DAG_ID, NAME_PATTERN, OFFSET }: SearchParamsKeysType = SearchParamsKeys;
 
 export const AssetsList = () => {
   const { t: translate } = useTranslation(["assets", "common"]);
+
+  useDocumentTitle(translate("common:nav.assets"));
+
   const [searchParams, setSearchParams] = useSearchParams();
 
-  const [savedSearchPattern, setSavedSearchPattern] = useSessionStorage("assets_search_temp", "");
-  const [namePattern, setNamePattern] = useState(searchParams.get(NAME_PATTERN_PARAM) ?? savedSearchPattern);
+  const dagId = searchParams.get(DAG_ID);
+  const namePattern = searchParams.get(NAME_PATTERN) ?? "";
+  const advancedSearch = useAdvancedSearch("assets");
 
   const { setTableURLState, tableURLState } = useTableURLState();
   const { pagination, sorting } = tableURLState;
   const [sort] = sorting;
-  const orderBy = sort ? [`${sort.desc ? "-" : ""}${sort.id}`] : undefined;
+  const orderBy = sort ? [`${sort.desc ? "-" : ""}${sort.id}`] : ["-last_asset_event_timestamp"];
 
-  const { data, error, isLoading } = useAssetServiceGetAssets({
-    limit: pagination.pageSize,
-    namePattern,
-    offset: pagination.pageIndex * pagination.pageSize,
-    orderBy,
+  const { filterConfigs, handleFiltersChange, initialValues } = useFiltersHandler(assetsFilterKeys);
+  const assetsFilterConfigs = filterConfigs.map((config) =>
+    config.key === DAG_ID ? { ...config, supportsAdvancedSearch: false } : config,
+  );
+
+  const hasEventsParam = searchParams.get(SearchParamsKeys.HAS_EVENTS);
+  let hasEvents = undefined;
+
+  if (hasEventsParam === "true") {
+    hasEvents = true;
+  } else if (hasEventsParam === "false") {
+    hasEvents = false;
+  }
+
+  const lastAssetEventTimestampGte = searchParams.get(SearchParamsKeys.LAST_ASSET_EVENT_TIMESTAMP_GTE);
+  const lastAssetEventTimestampLte = searchParams.get(SearchParamsKeys.LAST_ASSET_EVENT_TIMESTAMP_LTE);
+  const groupArg = useAdvancedSearchArg({
+    patternApiKey: "groupPattern",
+    prefixApiKey: "groupPrefixPattern",
+    storageKey: SearchParamsKeys.GROUP_PATTERN,
+    value: searchParams.get(SearchParamsKeys.GROUP_PATTERN),
   });
 
+  const { data, error, isLoading } = useAssetServiceGetAssetsUi(
+    {
+      ...groupArg,
+      dagIds: dagId === null || dagId === "" ? undefined : [dagId],
+      hasEvents,
+      lastAssetEventTimestampGte: lastAssetEventTimestampGte ?? undefined,
+      lastAssetEventTimestampLte: lastAssetEventTimestampLte ?? undefined,
+      limit: pagination.pageSize,
+      ...(advancedSearch.enabled ? { namePattern } : { namePrefixPattern: namePattern }),
+      offset: pagination.pageIndex * pagination.pageSize,
+      orderBy,
+    },
+    undefined,
+    { placeholderData: (prev) => prev },
+  );
+
+  const columns = createColumns(translate);
+  const totalEntries = data?.total_entries ?? 0;
+
   const handleSearchChange = (value: string) => {
-    setSavedSearchPattern(value);
-    if (value) {
-      searchParams.set(NAME_PATTERN_PARAM, value);
-    } else {
-      searchParams.delete(NAME_PATTERN_PARAM);
-    }
-    setSearchParams(searchParams);
     setTableURLState({
       pagination: { ...pagination, pageIndex: 0 },
       sorting,
     });
-    setNamePattern(value);
+    if (value) {
+      searchParams.set(NAME_PATTERN, value);
+    } else {
+      searchParams.delete(NAME_PATTERN);
+    }
+    searchParams.delete(OFFSET);
+    setSearchParams(searchParams);
   };
 
   return (
-    <>
-      <VStack alignItems="none">
-        <SearchBar
-          buttonProps={{ disabled: true }}
-          defaultValue={namePattern}
-          onChange={handleSearchChange}
-          placeHolder={translate("searchPlaceholder")}
-        />
-
-        <Heading py={3} size="md">
-          {data?.total_entries} {translate("common:asset", { count: data?.total_entries })}
-        </Heading>
-      </VStack>
-      <Box overflow="auto">
-        <DataTable
-          columns={createColumns(translate)}
-          data={data?.assets ?? []}
-          errorMessage={<ErrorAlert error={error} />}
-          initialState={tableURLState}
-          isLoading={isLoading}
-          modelName={translate("common:asset_one")}
-          onStateChange={setTableURLState}
-          total={data?.total_entries}
-        />
-      </Box>
-    </>
+    <DataTable
+      columns={columns}
+      data={data?.assets ?? []}
+      errorMessage={<ErrorAlert error={error} />}
+      filterActions={
+        <VStack alignItems="flex-start" gap={2} w="100%">
+          <SearchBar
+            advancedSearch={advancedSearch}
+            defaultValue={namePattern}
+            onChange={handleSearchChange}
+            placeholder={translate("searchPlaceholder")}
+          />
+          <FilterBar
+            configs={assetsFilterConfigs}
+            initialValues={initialValues}
+            onFiltersChange={handleFiltersChange}
+          />
+        </VStack>
+      }
+      initialState={tableURLState}
+      isLoading={isLoading}
+      modelName="common:asset"
+      onStateChange={setTableURLState}
+      total={totalEntries}
+    />
   );
 };

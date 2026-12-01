@@ -54,34 +54,111 @@ default is to build ``both`` type of distributions ``sdist`` and ``wheel``.
 
      breeze release-management prepare-airflow-distributions --distribution-format=wheel
 
+If you pass ``--tag`` fag, the distribution will create a source tarball release along with sdist.
+``--tag`` flag corresponds to actual tag in git.
+
+
 .. image:: ./images/output_release-management_prepare-airflow-distributions.svg
   :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_release-management_prepare-airflow-distributions.svg
   :width: 100%
   :alt: Breeze release-management prepare-airflow-distributions
 
 
-Preparing Airflow tarball
-"""""""""""""""""""""""""
+Preparing tarballs
+""""""""""""""""""
 
-You can prepare Airflow source tarball using Breeze:
+You can prepare source tarball using Breeze - they are used as official releases according to ASF release policies.
 
 .. code-block:: bash
 
-     breeze release-management prepare-airflow-tarball
+     breeze release-management prepare-tarball
 
 This prepares airflow -source.tar.gz package in the dist folder.
 
-You must specify ``--version`` flag which is a pre-release version of Airflow you are preparing the
-tarball for.
+.. code-block:: bash
+
+     breeze release-management prepare-tarball
+
+You can also specify distribution name which distribution of Airflow you are preparing the tarball for.
+By default it is "apache_airflow". The version will be automatically derived from the version specified
+in the --tag
 
 .. code-block:: bash
 
-     breeze release-management prepare-airflow-tarball --version 2.8.0rc1
+     breeze release-management prepare-tarball --tarball-type apache_airflow_ctl
 
-.. image:: ./images/output_release-management_prepare-airflow-tarball.svg
-  :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_release-management_prepare-airflow-tarball.svg
+When testing from HEAD of the branch when the tag
+
+.. image:: ./images/output_release-management_prepare-tarball.svg
+  :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_release-management_prepare-tarball.svg
   :width: 100%
-  :alt: Breeze release-management prepare-airflow-tarball
+  :alt: Breeze release-management prepare-tarball
+
+Validating Release Candidate for PMC
+"""""""""""""""""""""""""""""""""""""
+
+PMC members can use Breeze to run an automated verification of release candidates as an optional
+cross-check to the manual verification steps.
+
+See the full manual process in ``dev/README_RELEASE_AIRFLOW.md`` under "Verify the release candidate by PMC members".
+
+If the automation output disagrees with the manual verification, treat the manual verification as
+authoritative and report the discrepancy.
+
+This command validates SVN files, GPG signatures, SHA512 checksums, Apache RAT licenses, and
+reproducible builds.
+
+.. warning::
+
+      **Deprecation notice:** All checks except ``reproducible-build`` will be deprecated upon full
+      migration to Apache Trusted Releases (ATR). After migration, only the reproducible build check
+      will remain as the primary automated verification.
+
+Implementation notes
+^^^^^^^^^^^^^^^^^^^^
+
+* Reproducible build verification checks out the release tag, builds packages using the same
+  breeze commands as documented in README_RELEASE_AIRFLOW.md, and compares with SVN artifacts.
+* The validator performs a fast check for **SVN working copy locks** and fails early rather than
+  hanging on an ``svn`` command.
+
+Supported distributions
+^^^^^^^^^^^^^^^^^^^^^^^
+
+Currently supported:
+
+* ``--distribution airflow``
+
+Other values (``providers``, ``airflowctl``, ``python-client``) exist for future expansion but are not yet implemented.
+
+.. code-block:: bash
+
+          breeze release-management verify-rc-by-pmc \
+               --distribution airflow \
+               --version 3.1.3rc1 \
+               --task-sdk-version 1.1.3rc1 \
+               --path-to-airflow-svn ~/asf-dist/dev/airflow
+
+You can run individual checks by specifying the ``--checks`` flag:
+
+.. code-block:: bash
+
+    breeze release-management verify-rc-by-pmc \
+      --distribution airflow \
+      --version 3.1.3rc1 \
+     --task-sdk-version 1.1.3rc1 \
+      --path-to-airflow-svn ~/asf-dist/dev/airflow \
+      --checks reproducible-build,svn,licenses,signatures,checksums
+
+.. note::
+
+   This command is covered by Breeze integration tests that validate behavior against historical
+   SVN snapshots (pinned revisions) to keep it stable over time.
+
+.. image:: ./images/output_release-management_verify-rc-by-pmc.svg
+  :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_release-management_verify-rc-by-pmc.svg
+  :width: 100%
+  :alt: Breeze release-management verify-rc-by-pmc
 
 Start minor branch of Airflow
 """""""""""""""""""""""""""""
@@ -98,6 +175,20 @@ automates it.
   :width: 100%
   :alt: Breeze release-management create-minor-branch
 
+
+Start beta process
+""""""""""""""""""
+
+When we prepare a beta pre-release, we automate some of the steps we need to do.
+
+.. code-block:: bash
+
+     breeze release-management start-beta-process
+
+.. image:: ./images/output_release-management_start-beta-process.svg
+  :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_release-management_start-beta-process.svg
+  :width: 100%
+  :alt: Breeze release-management start-beta-process
 
 Start release candidate process
 """""""""""""""""""""""""""""""
@@ -132,7 +223,7 @@ Generating Airflow core Issue
 
 You can use Breeze to generate a Airflow core issue when you release new airflow.
 
-.. image:: ./images/output_release-management_generate-issue-content-providers.svg
+.. image:: ./images/output_release-management_generate-issue-content-core.svg
   :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_release-management_generate-issue-content-core.svg
   :width: 100%
   :alt: Breeze generate-issue-content-core
@@ -267,17 +358,15 @@ Adding git tags for providers
 """""""""""""""""""""""""""""
 
 This command can be utilized to manage git tags for providers within the Airflow remote repository during provider releases.
-Sometimes in cases when there is a connectivity issue to GitHub, it might be possible that local tags get created and lead to annoying errors.
-The default behaviour would be to clean such local tags up.
-
-The flag ``--clean-local-tags`` can be used to delete the local tags.
-
-However, If you want to disable this behaviour, set the envvar CLEAN_LOCAL_TAGS to false or use the
-``--no-clean-local-tags`` flag.
+By default (``--clean-tags``), the command recreates tags that already exist and force-pushes them, so
+you can re-run it after a failed push. Don't re-run it after a successful push: it would replace every
+published tag with a new tag object and change the tag dates that the provider metadata uses as release
+dates. Pass ``--no-clean-tags`` (or set ``CLEAN_TAGS=false``) to make it stop at the first tag that already
+exists locally.
 
 .. code-block:: bash
 
-     breeze release-management tag-providers
+     breeze release-management tag-providers --release-date YYYY-MM-DD
 
 These are all of the available flags for the ``tag-providers`` command:
 
@@ -339,7 +428,7 @@ Generating helm chart Issue
 
 You can use Breeze to generate a helm chart issue when you release new helm chart.
 
-.. image:: ./images/output_release-management_generate-issue-content-providers.svg
+.. image:: ./images/output_release-management_generate-issue-content-helm-chart.svg
   :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_release-management_generate-issue-content-helm-chart.svg
   :width: 100%
   :alt: Breeze generate-issue-content-helm-chart
@@ -370,6 +459,43 @@ You can also add ``--answer yes`` to perform non-interactive build.
   :width: 100%
   :alt: Breeze prepare-provider-documentation
 
+Classifying provider changes
+""""""""""""""""""""""""""""
+
+You can use Breeze to classify each provider's unreleased changes using hard-coded,
+high-confidence rules, flagging ambiguous commits as ``needs_llm`` for an agent or skill
+to assess. The result is emitted as JSON, providing a deterministic alternative to the
+``--non-interactive`` documentation run used purely for change discovery.
+
+The below example classifies the pending changes for all providers.
+
+.. code-block:: bash
+
+     breeze release-management classify-provider-changes
+
+.. image:: ./images/output_release-management_classify-provider-changes.svg
+  :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_release-management_classify-provider-changes.svg
+  :width: 100%
+  :alt: Breeze classify-provider-changes
+
+Updating provider next version
+""""""""""""""""""""""""""""""
+
+You can use Breeze to update references to other providers automatically to the
+next version of dependent providers, when they are commented with ``# use next version``
+(or ``#use next version`` without space after ``#``).
+
+The below example perform the upgrade.
+
+.. code-block:: bash
+
+     breeze release-management update-providers-next-version
+
+
+.. image:: ./images/output_release-management_update-providers-next-version.svg
+  :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_release-management_update-providers-next-version.svg
+  :alt: Breeze update-providers-next-version
+
 Preparing providers
 """""""""""""""""""
 
@@ -379,6 +505,12 @@ The distributions are prepared in ``dist`` folder. Note, that this command clean
 before running, so you should run it before generating Airflow package below as it will be removed.
 
 The below example builds providers in the wheel format.
+
+.. code-block:: bash
+
+     breeze release-management prepare-provider-distributions --distribution-format wheel
+
+The below example builds providers in both wheel and tar.gz (sdist) formats.
 
 .. code-block:: bash
 
@@ -398,6 +530,32 @@ You can see all providers available by running this command:
 
      breeze release-management prepare-provider-distributions --help
 
+If you pass ``--tag`` fag, the distribution will create a source tarball release along with sdist.
+``--tag`` flag corresponds to actual tag in git.
+
+.. note::
+
+    Before each provider is built, Breeze runs ``git clean -fdx -e .venv -e .idea -e .vscode``
+    inside the provider's source directory. This removes **all untracked and .gitignored**
+    files under that path — locally generated docs (``docs/_api``), sphinx caches,
+    ``__pycache__``, ``*.egg-info``, and any scratch files an RM produced while iterating.
+    The cleanup is necessary because the flit-based providers ship with explicit
+    ``[tool.flit.sdist]`` include lists that scan directories (``docs/``, ``tests/``,
+    ``src/``) rather than asking git, so any in-tree leftovers would otherwise leak into
+    the sdist/wheel and break reproducibility against the released artifacts on
+    dist.apache.org.
+
+    The top-level ``.venv``, ``.idea`` and ``.vscode`` directories at the **repository
+    root** are unaffected — they live outside any provider directory and are not in any
+    flit include path, so flit would never pick them up regardless. The ``-e .venv``,
+    ``-e .idea`` and ``-e .vscode`` excludes are a safety net for the rare case where
+    someone keeps a per-provider venv or IDE config **inside** the provider directory;
+    in that case the cleanup will still preserve them.
+
+    A dry-run pass (``git clean -ndx ...``) is printed first, so you see the list of
+    files that are about to be removed before the destructive pass runs.
+
+
 .. image:: ./images/output_release-management_prepare-provider-distributions.svg
   :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_release-management_prepare-provider-distributions.svg
   :width: 100%
@@ -407,7 +565,7 @@ Installing providers
 """"""""""""""""""""
 
 In some cases we want to just see if the providers generated can be installed with Airflow without
-verifying them. This happens automatically on CI for sdist pcackages but you can also run it manually if you
+verifying them. This happens automatically on CI for ``sdist`` packages but you can also run it manually if you
 just prepared providers and they are present in ``dist`` folder.
 
 .. code-block:: bash
@@ -532,6 +690,13 @@ Constraints are generated separately for each python version and there are separ
 * "constraints-no-providers" - those are constraints generated from only Apache Airflow, without any
   providers. If you want to manage Airflow separately and then add providers individually, you can
   use those.
+
+In the ``constraints`` mode every provider is pinned at the newest version PyPI holds for it. Pre-releases
+are only picked up with ``--allow-pre-releases`` (the constraints of a release candidate), except for the
+candidates the current constraints branch already pins: those are kept while PyPI still serves them, so a
+regular run does not undo a release candidate's constraints. ``--fail-on-pending-provider-candidates``
+(the constraints of a final release) fails instead when a provider's newest version is a candidate that
+was neither released nor yanked.
 
 These are all available flags of ``generate-constraints`` command:
 
@@ -736,11 +901,6 @@ properties of the dependencies. This is done by the ``export-dependency-informat
   :width: 100%
   :alt: Breeze sbom export dependency information
 
------
-
-Next step: Follow the `Advanced Breeze topics <10_advanced_breeze_topics.rst>`_ to
-learn more about Breeze internals.
-
 Preparing Airflow Task SDK distributions
 """""""""""""""""""""""""""""""""""
 
@@ -759,13 +919,16 @@ default is to build ``both`` type of distributions ``sdist`` and ``wheel``.
 
      breeze release-management prepare-task-sdk-distributions --distribution-format=wheel
 
+If you pass ``--tag`` fag, the distribution will create a source tarball release along with sdist.
+``--tag`` flag corresponds to actual tag in git.
+
 .. image:: ./images/output_release-management_prepare-task-sdk-distributions.svg
   :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_release-management_prepare-task-sdk-distributions.svg
   :width: 100%
   :alt: Breeze release-management prepare-task-sdk-distributions
 
 
-Preparing Airflow ctl distributions
+Preparing airflowctl distributions
 """""""""""""""""""""""""""""""""""
 
 You can prepare Airflow distributions using Breeze:
@@ -776,17 +939,72 @@ You can prepare Airflow distributions using Breeze:
 
 This prepares Airflow Task SDK .whl package in the dist folder.
 
-Again, you can specify optional ``--distribution-format`` flag to build selected formats of the Airflow ctl distributions,
+Again, you can specify optional ``--distribution-format`` flag to build selected formats of the airflowctl distributions,
 default is to build ``both`` type of distributions ``sdist`` and ``wheel``.
 
 .. code-block:: bash
 
      breeze release-management prepare-airflow-ctl-distributions --distribution-format=wheel
 
+If you pass ``--tag`` fag, the distribution will create a source tarball release along with sdist.
+``--tag`` flag corresponds to actual tag in git.
+
 .. image:: ./images/output_release-management_prepare-airflow-ctl-distributions.svg
   :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_release-management_prepare-airflow-ctl-distributions.svg
   :width: 100%
   :alt: Breeze release-management prepare-airflow-ctl-distributions
+
+Generating airflowctl changelog
+""""""""""""""""""""""""""""""""
+
+You can generate the RST changelog for an airflowctl release and have it automatically prepended to
+``airflow-ctl/RELEASE_NOTES.rst``. The command reads the git log between two refs filtered to the
+``airflow-ctl/`` directory, fetches PR metadata from GitHub, and categorises each PR by title prefix.
+
+.. code-block:: bash
+
+     breeze release-management generate-airflowctl-changelog --previous-release "airflow-ctl/0.1.3" --version "0.1.4"
+
+``--current-release`` defaults to ``HEAD`` so you do not need to create the tag first. Pass
+``--output-file -`` to print to stdout instead of modifying ``RELEASE_NOTES.rst``.
+
+.. image:: ./images/output_release-management_generate-airflowctl-changelog.svg
+  :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_release-management_generate-airflowctl-changelog.svg
+  :width: 100%
+  :alt: Breeze release-management generate-airflowctl-changelog
+
+Generating airflow-ctl issue
+""""""""""""""""""""""""""""
+
+You can use Breeze to generate an airflow-ctl issue when you release new airflow-ctl.
+
+.. image:: ./images/output_release-management_generate-issue-content-airflow-ctl.svg
+  :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_release-management_generate-issue-content-airflow-ctl.svg
+  :width: 100%
+  :alt: Breeze release-management generate-issue-content-airflow-ctl
+
+Preparing Apache Airflow Mypy distributions
+""""""""""""""""""""""""""""""""""""""""""""
+
+You can prepare Apache Airflow Mypy distributions using Breeze:
+
+.. code-block:: bash
+
+     breeze release-management prepare-mypy-distributions
+
+This prepares Apache Airflow Mypy .whl package in the dist folder.
+
+You can specify the optional ``--distribution-format`` flag to build selected formats of the Mypy distributions.
+The default is ``wheel``.
+
+.. code-block:: bash
+
+     breeze release-management prepare-mypy-distributions --distribution-format=both
+
+.. image:: ./images/output_release-management_prepare-mypy-distributions.svg
+  :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_release-management_prepare-mypy-distributions.svg
+  :width: 100%
+  :alt: Breeze release-management prepare-mypy-distributions
 
 Publishing the documentation to S3
 """"""""""""""""""""""""""""""""""
@@ -835,6 +1053,17 @@ To check what documents will be published to S3, you can use the ``--dry-run`` f
      breeze release-management publish-docs --source-dir-path /User/pavan/airflow-site/docs-archive
      --destination-location s3://airflow-docs/docs --dry-run
 
+After the sync the command rebuilds ``manifest/packages-metadata.json`` from a scan of every package in
+the bucket. When several publishes to one bucket can run at once, sync with ``--skip-packages-metadata``
+and rebuild the file in a separate, serialised step with ``--packages-metadata-only``, which needs no
+``--source-dir-path``. The ``Publish Docs to S3`` workflow does this so that provider and Airflow docs
+publishes can sync side by side.
+
+.. code-block:: bash
+
+     breeze release-management publish-docs-to-s3 --destination-location s3://airflow-docs/docs \
+     --packages-metadata-only
+
 These are all available flags of ``release-management publish-docs-to-s3`` command:
 
 .. image:: ./images/output_release-management_publish-docs.svg
@@ -868,6 +1097,10 @@ These are all available flags of ``workflow-run`` command:
 ``--site-env`` specifies the environment to use for the site (e.g., auto, live, staging). the default is auto, based on the ref it decides live or staging.
 ``--refresh-site`` specifies whether to refresh the site after publishing the documentation. This triggers workflow on apache/airflow-site repository to refresh the site.
 ``--skip-write-to-stable-folder`` specifies the documentation packages to skip writing to the stable folder.
+``--ignore-missing-inventories`` when set, the publish workflow will not fail if third-party intersphinx
+inventories cannot be downloaded. By default, the publish workflow fails on missing inventories to ensure
+complete cross-references in published documentation. Use this flag only when you need to publish despite
+temporary third-party inventory outages.
 
 
 These are all available flags of ``workflow-run publish-docs`` command:
@@ -876,6 +1109,187 @@ These are all available flags of ``workflow-run publish-docs`` command:
   :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_workflow-run_publish-docs.svg
   :width: 100%
   :alt: Breeze workflow-run publish-docs
+
+Syncing the staging site with main
+""""""""""""""""""""""""""""""""""
+
+Before publishing release candidate docs to staging, reset the ``staging`` branches of
+``apache/airflow-site`` and ``apache/airflow-site-archive`` to ``main`` with the
+``breeze workflow-run sync-staging-to-main`` command. It triggers the ``reset-staging.yml`` workflow in both
+repositories, which force-updates each ``staging`` branch to the current ``main`` commit (``main`` itself is
+not changed); in ``apache/airflow-site`` it also rebuilds the staging site. Before asking for confirmation,
+the command lists the commits that exist only on each ``staging`` branch (and would be dropped), so you can
+tell whether the branch holds docs prepared for another release.
+
+.. warning::
+
+   Skip this step if a vote for any other release is in progress. The ``staging`` branches hold the
+   docs prepared for that vote, and resetting them to ``main`` overwrites them. The command asks for
+   confirmation before triggering the workflow.
+
+These are all available flags of ``workflow-run sync-staging-to-main`` command:
+
+.. image:: ./images/output_workflow-run_sync-staging-to-main.svg
+  :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_workflow-run_sync-staging-to-main.svg
+  :width: 100%
+  :alt: Breeze workflow-run sync-staging-to-main
+
+Resolving the constraints for a release
+"""""""""""""""""""""""""""""""""""""""
+
+To trigger the GitHub Actions workflow that resolves, publishes and tags the constraints belonging to a
+release, you can use the ``breeze workflow-run release-constraints`` command. The release commands trigger
+it themselves, so this is for redoing a candidate's constraints or producing them for a release cut before
+the workflow existed.
+
+The stage is derived from ``--version`` alone, so it cannot be set inconsistently with it. A candidate
+(``3.1.3rc1``) resolves allowing pre-releases for ``apache-airflow-providers-*`` — the providers of the wave
+being voted on are on PyPI only as ``rcN`` versions. A final (``3.1.3``) resolves without them, and fails
+while any provider's newest version on PyPI is still a candidate: each one has to be released or yanked
+first (yanked versions are skipped), so the released constraints neither pin a candidate nor silently pass
+over one. Both commit onto ``constraints-X-Y`` and tag the result ``constraints-<VERSION>``; the final's
+commit is what makes the released constraints the baseline everything downstream reads.
+
+These are all available flags of ``workflow-run release-constraints`` command:
+
+.. image:: ./images/output_workflow-run_release-constraints.svg
+  :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_workflow-run_release-constraints.svg
+  :width: 100%
+  :alt: Breeze workflow-run release-constraints
+
+Refreshing the base images before a release
+"""""""""""""""""""""""""""""""""""""""""""
+
+The images are built on hardened Python base images pinned to digests, and the legacy images on pinned
+Python patch releases. Only the "Upgrade important CI environment" upgrade moves those pins, to images the
+mirror already has, so the release manager runs it before every beta (for ``main``) and before every
+test-to-stable PR (for the release branch), with one command.
+
+``breeze workflow-run upgrade-check`` mirrors the latest hardened base images first and waits for it, then
+upgrades the branch - by default the branch breeze comes from. For ``main`` it runs the upgrade check
+workflow, which opens an upgrade PR, and waits for it. For a ``vX-Y-test`` branch it runs
+``breeze ci upgrade --push-to-target-branch`` in your checkout, which pushes the upgrade straight to the
+branch, the head of the test-to-stable PR. That runs locally, as the release branch rules let only
+committers push without CI having passed. It fails, rather than switching, resetting or cleaning anything,
+when the checkout is not at the tip of the branch or has local changes. Both need ``gh`` credentials that
+may dispatch ``apache/airflow`` workflows, and check that first.
+
+These are all available flags of ``workflow-run upgrade-check`` command:
+
+.. image:: ./images/output_workflow-run_upgrade-check.svg
+  :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_workflow-run_upgrade-check.svg
+  :width: 100%
+  :alt: Breeze workflow-run upgrade-check
+
+``breeze workflow-run mirror-base-images`` runs only the mirror on ``main`` and waits for it. The mirror is
+shared by all branches, and ``main`` mirrors every Python version an active release branch still builds
+on. The upgrade check workflow runs it in a job of its own, so the token that may dispatch workflows never
+reaches the job running the upgraded tools.
+
+These are all available flags of ``workflow-run mirror-base-images`` command:
+
+.. image:: ./images/output_workflow-run_mirror-base-images.svg
+  :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_workflow-run_mirror-base-images.svg
+  :width: 100%
+  :alt: Breeze workflow-run mirror-base-images
+
+Publishing the schema files to S3
+"""""""""""""""""""""""""""""""""
+
+Alongside the documentation, the ``Publish Docs to S3`` workflow also publishes generated schema artifacts
+to the same docs bucket, under the ``schemas/`` prefix (served at ``https://airflow.apache.org/schemas/``):
+
+* The Execution API OpenAPI spec ``schemas/execution-api/<version>.json``
+* The Supervisor JSON Schema ``schemas/supervisor-schema/<version>.json``
+* The YAML Dag JSON Schema ``schemas/dag/<version>.json``
+
+Each dated file is immutable, so the command uploads individual objects and skips a date that already exists
+unless ``--overwrite`` is given. Publishing is gated on the package set. The Execution API schema is published
+when ``apache-airflow`` is built; the Supervisor and YAML Dag schemas when ``task-sdk`` is built.
+
+To publish the schema files to S3, use the ``release-management publish-schemas-to-s3`` command:
+
+.. code-block:: bash
+
+     breeze release-management publish-schemas-to-s3 \
+       --execution-api execution-api.json \
+       --supervisor supervisor-schema.json \
+       --dag dag.json \
+       --destination-location s3://live-docs-airflow-apache-org/schemas/
+
+``--destination-location`` is the ``s3://<bucket>/schemas/`` location to publish under; each schema is
+written to ``<location>/<schema-type>/<version>.json``. Pass at least one of
+``--execution-api`` / ``--supervisor`` / ``--dag``.
+
+These are all available flags of ``release-management publish-schemas-to-s3`` command:
+
+.. image:: ./images/output_release-management_publish-schemas-to-s3.svg
+  :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_release-management_publish-schemas-to-s3.svg
+  :width: 100%
+  :alt: Breeze release-management publish-schemas-to-s3
+
+Checking release files
+""""""""""""""""""""""
+
+To verify that all expected packages and artifacts are present in the Apache Airflow SVN release directory,
+you can use the ``breeze release-management check-release-files`` command. This is useful for release
+managers and PMC members to validate that all required files (including .asc signatures and .sha512
+checksums) are present when voting for release.
+
+The command supports checking files for different release types:
+
+**Checking Airflow release files:**
+
+.. code-block:: bash
+
+     breeze release-management check-release-files airflow --path-to-airflow-svn ~/code/asf-dist/dev/airflow --version 2.8.1rc2
+
+**Checking Task SDK release files:**
+
+.. code-block:: bash
+
+     breeze release-management check-release-files task-sdk --path-to-airflow-svn ~/code/asf-dist/dev/airflow --version 1.0.0rc1
+
+**Checking Airflow CTL release files:**
+
+.. code-block:: bash
+
+     breeze release-management check-release-files airflow-ctl --path-to-airflow-svn ~/code/asf-dist/dev/airflow --version 0.1.0rc1
+
+**Checking Python client release files:**
+
+.. code-block:: bash
+
+     breeze release-management check-release-files python-client --path-to-airflow-svn ~/code/asf-dist/dev/airflow --version 2.10.0rc1
+
+**Checking Provider release files:**
+
+.. code-block:: bash
+
+     breeze release-management check-release-files providers --path-to-airflow-svn ~/code/asf-dist/dev/airflow --release-date 2024-01-01
+
+For providers, you can specify a custom packages file (default is ``packages.txt``):
+
+.. code-block:: bash
+
+     breeze release-management check-release-files providers --path-to-airflow-svn ~/code/asf-dist/dev/airflow --release-date 2024-01-01 --packages-file my-packages.txt
+
+The command checks for the presence of:
+
+* Source distributions (``.tar.gz``)
+* Wheel distributions (``.whl``)
+* ASF signatures (``.asc``)
+* SHA512 checksums (``.sha512``)
+
+If any expected files are missing, the command will report them and exit with a non-zero status code.
+If all files are present, it will also provide a Dockerfile snippet you can use to test the installation.
+
+These are all available flags of ``release-management check-release-files`` command:
+
+.. image:: ./images/output_release-management_check-release-files.svg
+  :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_release-management_check-release-files.svg
+  :width: 100%
+  :alt: Breeze check-release-files
 
 Constraints version check
 """""""""""""""""""""""""
@@ -894,4 +1308,109 @@ Example usage:
 
 .. code-block:: bash
 
-     breeze release-management constraints-version-check --python 3.10 --airflow-constraints-mode constraints-source-providers --explain-why
+     breeze release-management constraints-version-check --python 3.11 --airflow-constraints-mode constraints-source-providers --explain-why
+
+
+Mirror the hardened Python base images
+""""""""""""""""""""""""""""""""""""""
+
+The CI and PROD images are built on a Docker Hardened Image for Python. Pulling that image from
+its origin requires a Docker Hub login, so the tags Airflow builds on are mirrored to Airflow's
+own public registry and ``BASE_IMAGE`` points there - building the images then needs no registry
+credentials at all. A scheduled workflow keeps the mirror current; this command is what it runs,
+and what you run by hand when a new Python patch release needs mirroring straight away.
+
+Both the pinned tag and the floating major/minor tag are mirrored, so documentation and ad-hoc
+builds can keep referring to the floating one.
+
+These are all available flags of ``release-management mirror-base-images`` command:
+
+.. image:: ./images/output_release-management_mirror-base-images.svg
+  :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_release-management_mirror-base-images.svg
+  :width: 100%
+  :alt: Breeze mirror base images
+
+Example usage:
+
+.. code-block:: bash
+
+     breeze release-management mirror-base-images --python 3.10
+
+Without ``--python`` every currently supported Python version is mirrored.
+
+
+Build the OS-dependencies images
+""""""""""""""""""""""""""""""""
+
+Pinning the base image to a digest does not pin the ``dhi.io`` apt repository the OS dependencies are
+installed from: it moves on - and drops the package versions it replaced - whenever Docker rebuilds its
+images, so the same commit could build today and fail tomorrow. The CI image and the PROD images built
+by CI and the release workflows therefore start from images in which ``install_os_dependencies.sh``
+already ran, one per installation type (``ci``, ``dev`` and ``runtime``). They are built from the
+``ci-os-deps``, ``dev-os-deps`` and ``runtime-os-deps`` stages of the Dockerfiles, on the base images the
+mirror serves, and pinned in ``dev/breeze/src/airflow_breeze/files/hardened_os_deps_image_digests.json``
+by the same upgrade that moves the base image pins. Only ``main`` carries pins: the images are built from
+``main``'s script and Dockerfiles, so on a release branch they would not match its own installation - the
+upgrade leaves the file empty on any other branch until there are images per branch.
+
+The "Mirror hardened base images" workflow runs this command daily, natively on an AMD and an ARM runner,
+after it mirrored the base images - also for a newer Python patch release the mirror already copied, so
+its images are published by the time the upgrade moves the base image pin to it. Its six-hourly runs only
+mirror, and the run the upgrade check dispatches
+(``breeze workflow-run mirror-base-images --no-build-os-deps-images``) builds nothing either. Every input
+of an image - the base image digest, the script, its Dockerfile stage and its build args - is part of its
+tag, so an image is built only when one of them changed.
+
+These are all available flags of ``release-management build-os-deps-images`` command:
+
+.. image:: ./images/output_release-management_build-os-deps-images.svg
+  :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_release-management_build-os-deps-images.svg
+  :width: 100%
+  :alt: Breeze build OS-dependencies images
+
+Example usage:
+
+.. code-block:: bash
+
+     breeze release-management build-os-deps-images --platform linux/arm64 --python 3.13
+
+In the workflow, the build and publish jobs get the base image digests the run's own mirror job mirrored
+(``--base-image-digests``), so a mirror-only run moving the tags meanwhile does not change what they
+build and publish - the OS-dependencies jobs have concurrency groups of their own and do not hold up the
+mirror runs.
+
+The script records what it installed with in the image, and a build on it installs nothing when nothing
+differs. When a PR changes the variables the script installs with (such as the Go or Node.js versions),
+the installation runs again on top of the pinned image, so the change is still exercised; a PR that
+changes the script, the client scripts or the keys builds from ``BASE_IMAGE`` in CI instead. Builds with
+another base image, Debian version or apt dependencies do not use the pinned images at all and install
+from the apt repositories.
+
+
+Publish the OS-dependencies images
+""""""""""""""""""""""""""""""""""
+
+Once both platforms are built, this command merges them into a multi-platform image and moves the tag
+the upgrade check pins - the latest published OS-dependencies image of a Python patch release - to it.
+The merged image keeps its own tag, which has every input in it and never moves, so a pinned digest
+stays tagged. When it moves a tag, the workflow triggers the upgrade check, which pins the latest image
+of each Python patch release whatever base image digest it was built on: the image carries its own
+Python, so it need not share the digest of the base image pin, which moves several times a day.
+
+These are all available flags of ``release-management publish-os-deps-images`` command:
+
+.. image:: ./images/output_release-management_publish-os-deps-images.svg
+  :target: https://raw.githubusercontent.com/apache/airflow/main/dev/breeze/doc/images/output_release-management_publish-os-deps-images.svg
+  :width: 100%
+  :alt: Breeze publish OS-dependencies images
+
+Example usage:
+
+.. code-block:: bash
+
+     breeze release-management publish-os-deps-images --python 3.13
+
+
+-----
+
+Next step: Follow the `UI Tasks <10_ui_tasks.rst>`_ to learn more about UI tasks.

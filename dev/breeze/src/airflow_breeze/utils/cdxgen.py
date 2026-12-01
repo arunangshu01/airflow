@@ -21,7 +21,6 @@ import atexit
 import multiprocessing
 import os
 import signal
-import sys
 import time
 from abc import abstractmethod
 from collections.abc import Generator
@@ -36,7 +35,7 @@ from airflow_breeze.global_constants import (
     AIRFLOW_PYTHON_COMPATIBILITY_MATRIX,
     DEFAULT_PYTHON_MAJOR_MINOR_VERSION,
 )
-from airflow_breeze.utils.console import Output, get_console
+from airflow_breeze.utils.console import Output, console_print, get_console
 from airflow_breeze.utils.github import (
     download_constraints_file,
     download_file_from_github,
@@ -71,54 +70,69 @@ def start_cdxgen_servers(application_root_path: Path, run_in_parallel: bool, par
         for i in range(parallelism):
             fork_cdxgen_server(application_root_path, port=8080 + i)
     time.sleep(1)
-    get_console().print("[info]Waiting for cdxgen server(s) to start")
+    console_print("[info]Waiting for cdxgen server(s) to start")
     time.sleep(3)
     if os.environ.get("CI", "false") == "true":
         # In CI we wait longer for the server to start
-        get_console().print("[info]Waiting longer for cdxgen server(s) to start in CI")
+        console_print("[info]Waiting longer for cdxgen server(s) to start in CI")
         time.sleep(5)
         print("::endgroup::")
 
 
+def remove_cdxgen_server(name: str) -> None:
+    # `docker run -t` does not forward signals to the container, so terminating the `docker run`
+    # process leaves the server running and holding its memory for the rest of the CI job.
+    run_command(["docker", "rm", "--force", name], check=False, capture_output=True, quiet=True)
+
+
 def fork_cdxgen_server(application_root_path, port=9090):
+    name = f"airflow-cdxgen-server-{port}"
+    remove_cdxgen_server(name)
     pid = os.fork()
     if pid:
-        # Parent process - send signal to process group of the child process
+        # Parent process - send signal to process group of the child process. atexit runs the
+        # handlers in reverse, so the container is removed after its `docker run` is terminated.
+        atexit.register(remove_cdxgen_server, name)
         atexit.register(os.killpg, pid, signal.SIGTERM)
         # Give the server child process some time to start
     else:
-        # Check if we are not a group leader already (We should not be)
-        if os.getpid() != os.getsid(0):
-            # and create a new process group where we are the leader
-            os.setpgid(0, 0)
-        run_command(
-            [
-                "docker",
-                "run",
-                "--init",
-                "--rm",
-                "-p",
-                f"{port}:{port}",
-                "-v",
-                "/tmp:/tmp",
-                "-v",
-                f"{application_root_path}:/app",
-                "-t",
-                "ghcr.io/cyclonedx/cdxgen",
-                "--server",
-                "--server-host",
-                "0.0.0.0",
-                "--server-port",
-                str(port),
-            ],
-            check=True,
-        )
-        # we should get here when the server gets terminated
-        sys.exit(0)
+        try:
+            # Check if we are not a group leader already (We should not be)
+            if os.getpid() != os.getsid(0):
+                # and create a new process group where we are the leader
+                os.setpgid(0, 0)
+            run_command(
+                [
+                    "docker",
+                    "run",
+                    "--init",
+                    "--rm",
+                    "--name",
+                    name,
+                    "-p",
+                    f"{port}:{port}",
+                    "-v",
+                    "/tmp:/tmp",
+                    "-v",
+                    f"{application_root_path}:/app",
+                    "-t",
+                    "ghcr.io/cyclonedx/cdxgen",
+                    "--server",
+                    "--server-host",
+                    "0.0.0.0",
+                    "--server-port",
+                    str(port),
+                ],
+                check=True,
+            )
+        finally:
+            # We get here when the server gets terminated. The child inherited the atexit handlers
+            # of the servers forked before it, which would stop those servers, so they are skipped.
+            os._exit(0)
 
 
 def get_port_mapping(x):
-    # if we do not sleep here, then we could skip mapping for some process if it is handle
+    # if we do not sleep here, then we could skip mapping for some process if it is handled
     time.sleep(1)
     return multiprocessing.current_process().name, 8080 + x
 
@@ -157,9 +171,7 @@ def list_providers_from_providers_requirements(
         provider_version_documentation_directory = provider_documentation_directory / provider_version
 
         if not provider_version_documentation_directory.exists():
-            get_console().print(
-                f"[warning]The {provider_version_documentation_directory} does not exist. Skipping"
-            )
+            console_print(f"[warning]The {provider_version_documentation_directory} does not exist. Skipping")
             continue
 
         yield (node_name, provider_id, provider_version, provider_version_documentation_directory)
@@ -348,6 +360,7 @@ class SbomCoreJob(SbomApplicationJob):
     include_provider_dependencies: bool
     include_python: bool
     include_npm: bool
+    constraints_reference: str | None = None
 
     def get_job_name(self) -> str:
         name = f"{self.airflow_version}"
@@ -393,8 +406,9 @@ class SbomCoreJob(SbomApplicationJob):
         else:
             source_dir_with_file.unlink(missing_ok=True)
         if self.include_python:
+            constraints_reference = self.constraints_reference or f"constraints-{self.airflow_version}"
             if not download_constraints_file(
-                constraints_reference=f"constraints-{self.airflow_version}",
+                constraints_reference=constraints_reference,
                 python_version=self.python_version,
                 airflow_constraints_mode="constraints"
                 if self.include_provider_dependencies

@@ -23,18 +23,24 @@ import { LuChartColumn } from "react-icons/lu";
 import { MdOutlineEventNote, MdOutlineTask } from "react-icons/md";
 import { useParams } from "react-router-dom";
 
-import { useTaskServiceGetTask, useHumanInTheLoopServiceGetHitlDetails } from "openapi/queries";
-import { usePluginTabs } from "src/hooks/usePluginTabs";
+import { useTaskServiceGetTask } from "openapi/queries";
+
 import { DetailsLayout } from "src/layouts/Details/DetailsLayout";
+
+import { usePluginTabs } from "src/hooks/usePluginTabs";
+import { useRequiredActionTabs } from "src/hooks/useRequiredActionTabs";
 import { useGridStructure } from "src/queries/useGridStructure.ts";
+import { useDocumentTitle } from "src/utils";
 import { getGroupTask } from "src/utils/groupTask";
 
 import { GroupTaskHeader } from "./GroupTaskHeader";
 import { Header } from "./Header";
 
 export const Task = () => {
-  const { t: translate } = useTranslation("dag");
+  const { t: translate } = useTranslation(["dag", "hitl"]);
   const { dagId = "", groupId, runId, taskId } = useParams();
+
+  useDocumentTitle(groupId ?? taskId);
 
   // Get external views with task destination
   const externalTabs = usePluginTabs("task");
@@ -59,36 +65,26 @@ export const Task = () => {
 
   const groupTask = getGroupTask(dagStructure, groupId);
 
-  // Check if this task has any HITL details
-  const { data: hitlData } = useHumanInTheLoopServiceGetHitlDetails(
+  // Handle required action tabs with shared utility
+  const { tabs: processedTabs } = useRequiredActionTabs(
     {
-      dagIdPattern: dagId,
+      dagId,
       dagRunId: runId,
+      taskId: Boolean(groupId) ? undefined : taskId,
+      taskIdPattern: groupId,
     },
-    undefined,
-    {
-      enabled: Boolean(dagId && (groupId !== undefined || taskId !== undefined)),
-    },
+    tabs,
   );
 
-  const hasHitlForTask =
-    (hitlData?.hitl_details.filter((hitl) => hitl.task_instance.task_id === taskId).length ?? 0) > 0;
-
-  const displayTabs = (groupId === undefined ? tabs : tabs.filter((tab) => tab.value !== "events")).filter(
-    (tab) => {
-      if (tab.value === "required_actions" && !hasHitlForTask) {
-        return false;
-      }
-
-      return true;
-    },
-  );
+  // Filter out events tab for group tasks
+  const displayTabs =
+    groupId === undefined ? processedTabs : processedTabs.filter((tab) => tab.value !== "events");
 
   return (
     <ReactFlowProvider>
       <DetailsLayout error={error} isLoading={isLoading} tabs={displayTabs}>
         {task === undefined ? undefined : <Header task={task} />}
-        {groupTask ? <GroupTaskHeader title={groupTask.label} /> : undefined}
+        {groupTask ? <GroupTaskHeader docMd={groupTask.doc_md} title={groupTask.label} /> : undefined}
       </DetailsLayout>
     </ReactFlowProvider>
   );

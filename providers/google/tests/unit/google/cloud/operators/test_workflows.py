@@ -17,10 +17,15 @@
 from __future__ import annotations
 
 import datetime
+import json
+import re
 from unittest import mock
 
+import pendulum
 from google.protobuf.timestamp_pb2 import Timestamp
 
+from airflow.models.dagrun import DagRun
+from airflow.providers.common.compat.sdk import Context
 from airflow.providers.google.cloud.operators.workflows import (
     WorkflowsCancelExecutionOperator,
     WorkflowsCreateExecutionOperator,
@@ -32,6 +37,9 @@ from airflow.providers.google.cloud.operators.workflows import (
     WorkflowsListWorkflowsOperator,
     WorkflowsUpdateWorkflowOperator,
 )
+from airflow.utils.hashlib_wrapper import md5
+
+from tests_common.test_utils.version_compat import AIRFLOW_V_3_0_PLUS
 
 BASE_PATH = "airflow.providers.google.cloud.operators.workflows.{}"
 LOCATION = "europe-west1"
@@ -85,6 +93,31 @@ class TestWorkflowsCreateWorkflowOperator:
         )
 
         assert result == mock_object.to_dict.return_value
+
+    def test_execute_without_workflow_id(self):
+        op = WorkflowsCreateWorkflowOperator(
+            task_id="test_task",
+            workflow=WORKFLOW,
+            workflow_id="",
+            location=LOCATION,
+            project_id=PROJECT_ID,
+            retry=RETRY,
+            timeout=TIMEOUT,
+            metadata=METADATA,
+            gcp_conn_id=GCP_CONN_ID,
+            impersonation_chain=IMPERSONATION_CHAIN,
+        )
+        hash_base = json.dumps(WORKFLOW, sort_keys=True)
+        date = pendulum.datetime(2025, 1, 1)
+        ctx = Context(logical_date=date)
+        if AIRFLOW_V_3_0_PLUS:
+            ctx["dag_run"] = DagRun(run_after=date)
+        expected = md5(f"airflow_{op.dag_id}_test_task_{date.isoformat()}_{hash_base}".encode()).hexdigest()
+        assert op._workflow_id(ctx) == re.sub(r"[:\-+.]", "_", expected)
+
+        if AIRFLOW_V_3_0_PLUS:
+            ctx = Context(dag_run=DagRun(run_after=date))
+            assert op._workflow_id(ctx) == re.sub(r"[:\-+.]", "_", expected)
 
 
 class TestWorkflowsUpdateWorkflowOperator:
@@ -170,9 +203,7 @@ class TestWorkflowsListWorkflowsOperator:
     @mock.patch(BASE_PATH.format("WorkflowsHook"))
     def test_execute(self, mock_hook, mock_object):
         timestamp = Timestamp()
-        timestamp.FromDatetime(
-            datetime.datetime.now(tz=datetime.timezone.utc) + datetime.timedelta(minutes=5)
-        )
+        timestamp.FromDatetime(datetime.datetime.now(tz=datetime.UTC) + datetime.timedelta(minutes=5))
         workflow_mock = mock.MagicMock()
         workflow_mock.start_time = timestamp
         mock_hook.return_value.list_workflows.return_value = [workflow_mock]
@@ -331,7 +362,7 @@ class TestWorkflowExecutionsListExecutionsOperator:
     @mock.patch(BASE_PATH.format("Execution"))
     @mock.patch(BASE_PATH.format("WorkflowsHook"))
     def test_execute(self, mock_hook, mock_object):
-        start_date_filter = datetime.datetime.now(tz=datetime.timezone.utc) + datetime.timedelta(minutes=5)
+        start_date_filter = datetime.datetime.now(tz=datetime.UTC) + datetime.timedelta(minutes=5)
         execution_mock = mock.MagicMock()
         execution_mock.start_time = start_date_filter
         mock_hook.return_value.list_executions.return_value = [execution_mock]

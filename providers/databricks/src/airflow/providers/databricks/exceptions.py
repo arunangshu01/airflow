@@ -21,7 +21,7 @@
 
 from __future__ import annotations
 
-from airflow.exceptions import AirflowException
+from airflow.providers.common.compat.sdk import AirflowException
 
 
 class DatabricksSqlExecutionError(AirflowException):
@@ -30,3 +30,61 @@ class DatabricksSqlExecutionError(AirflowException):
 
 class DatabricksSqlExecutionTimeout(DatabricksSqlExecutionError):
     """Raised when a sql execution times out."""
+
+
+class DatabricksOperatorPayloadError(AirflowException):
+    """Raised when a Databricks operator payload is invalid."""
+
+
+class DatabricksWarehouseError(AirflowException):
+    """Raised when a SQL warehouse fails to reach or times out waiting for a target state."""
+
+
+class DatabricksAgentInvocationError(AirflowException):
+    """Raised when an agent invocation fails or cannot be completed."""
+
+
+class DatabricksAgentInvocationTimeout(DatabricksAgentInvocationError):
+    """Raised when waiting for an agent invocation times out."""
+
+
+class DatabricksApiError(AirflowException):
+    """Raised when a Databricks REST API call returns an error response."""
+
+    def __init__(
+        self, message: str, *, http_status_code: int | None = None, error_code: str | None = None
+    ) -> None:
+        super().__init__(message)
+        self.http_status_code = http_status_code
+        self.error_code = error_code
+
+
+class DatabricksUnityMCPError(DatabricksApiError):
+    """Raised when a call to a Unity Gateway MCP Service fails."""
+
+
+class DatabricksUnityMCPAccessDeniedError(DatabricksUnityMCPError):
+    """
+    Raised when the gateway will not let the caller invoke the service.
+
+    The service may not exist, the caller may lack a privilege on it, or its credentials may be invalid.
+    """
+
+
+class DatabricksUnityMCPThrottledError(DatabricksUnityMCPError):
+    """Raised when the gateway rate-limits the caller."""
+
+    def __init__(
+        self, message: str, *, http_status_code: int | None = None, retry_after: float | None = None
+    ) -> None:
+        super().__init__(message, http_status_code=http_status_code)
+        self.retry_after = retry_after
+
+
+class DatabricksUnityMCPTransportError(DatabricksUnityMCPError):
+    """
+    Raised when the gateway cannot be reached or the connection drops.
+
+    When this interrupts a tool call, the tool may or may not have run, so the call is not
+    retried automatically.
+    """

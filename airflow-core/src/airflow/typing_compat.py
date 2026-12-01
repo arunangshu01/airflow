@@ -19,20 +19,7 @@
 
 from __future__ import annotations
 
-__all__ = [
-    "Literal",
-    "ParamSpec",
-    "Self",
-    "TypeAlias",
-    "TypeGuard",
-]
-
-import sys
+__all__ = ["Literal", "ParamSpec", "Self", "TypeAlias", "TypeGuard", "Unpack", "assert_never"]
 
 # Keeping this for backwards-compat with old providers
-from typing import Literal, ParamSpec, TypeAlias, TypeGuard
-
-if sys.version_info >= (3, 11):
-    from typing import Self
-else:
-    from typing_extensions import Self
+from typing import Literal, ParamSpec, Self, TypeAlias, TypeGuard, Unpack, assert_never

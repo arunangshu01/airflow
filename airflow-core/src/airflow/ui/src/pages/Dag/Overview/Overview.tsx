@@ -16,9 +16,10 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { Box, HStack, Skeleton } from "@chakra-ui/react";
-import dayjs from "dayjs";
 import { lazy, useState, Suspense } from "react";
+
+import { Box, HStack, Skeleton, VStack } from "@chakra-ui/react";
+import dayjs from "dayjs";
 import { useTranslation } from "react-i18next";
 import { useParams } from "react-router-dom";
 import { useLocalStorage } from "usehooks-ts";
@@ -26,13 +27,25 @@ import { useLocalStorage } from "usehooks-ts";
 import {
   useAssetServiceGetAssetEvents,
   useDagRunServiceGetDagRuns,
+  usePluginServiceGetPlugins,
   useTaskInstanceServiceGetTaskInstances,
 } from "openapi/queries";
+
+import { ReactPlugin } from "src/pages/ReactPlugin";
+
 import { AssetEvents } from "src/components/Assets/AssetEvents";
 import { DurationChart } from "src/components/DurationChart";
+import { SlowestTaskInstancesChart } from "src/components/SlowestTaskInstancesChart";
 import TimeRangeSelector from "src/components/TimeRangeSelector";
 import { TrendCountButton } from "src/components/TrendCountButton";
+
+import { dagRunsLimitKey } from "src/constants/localStorage";
+import { SearchParamsKeys } from "src/constants/searchParams";
+import { useScopedPluginViews } from "src/hooks/useScopedPluginViews";
 import { useGridRuns } from "src/queries/useGridRuns.ts";
+import { isStatePending, useAutoRefresh } from "src/utils";
+
+import { DagDeadlines } from "./DagDeadlines";
 
 const FailedLogs = lazy(() => import("./FailedLogs"));
 
@@ -56,7 +69,25 @@ export const Overview = () => {
     state: ["failed"],
   });
 
-  const [limit] = useLocalStorage<number>(`dag_runs_limit-${dagId}`, 10);
+  const failedTaskCount = failedTasks?.total_entries ?? 0;
+
+  const { data: slowestTaskInstancesData, isLoading: isLoadingSlowestTaskInstances } =
+    useTaskInstanceServiceGetTaskInstances(
+      {
+        dagId: dagId ?? "",
+        dagRunId: "~",
+        limit: 10,
+        orderBy: ["-duration"],
+        runAfterGte: startDate,
+        runAfterLte: endDate,
+        state: ["success", "failed"],
+      },
+      undefined,
+      { enabled: Boolean(dagId) },
+    );
+
+  const [limit] = useLocalStorage<number>(dagRunsLimitKey(dagId ?? ""), 10);
+
   const { data: failedRuns, isLoading: isLoadingFailedRuns } = useDagRunServiceGetDagRuns({
     dagId: dagId ?? "",
     limit,
@@ -65,6 +96,9 @@ export const Overview = () => {
     state: ["failed"],
   });
   const { data: gridRuns, isLoading: isLoadingRuns } = useGridRuns({ limit });
+  const refetchInterval = useAutoRefresh({ dagId });
+  const isAutoRefreshing =
+    Boolean(refetchInterval) && (gridRuns ?? []).some((run) => isStatePending(run.state));
   const { data: assetEventsData, isLoading: isLoadingAssetEvents } = useAssetServiceGetAssetEvents({
     limit,
     orderBy: [assetSortBy],
@@ -72,10 +106,13 @@ export const Overview = () => {
     timestampGte: startDate,
     timestampLte: endDate,
   });
+  const { data: pluginData } = usePluginServiceGetPlugins();
+  const reactApps = pluginData?.plugins.flatMap((plugin) => plugin.react_apps) ?? [];
+  const dagOverviewReactPlugins = useScopedPluginViews(reactApps, "dag_overview");
 
   return (
-    <Box m={4} spaceY={4}>
-      <Box my={2}>
+    <VStack alignItems="stretch" gap={4} m={4}>
+      <Box my={2} order={1}>
         <TimeRangeSelector
           defaultValue={defaultHour}
           endDate={endDate}
@@ -84,19 +121,19 @@ export const Overview = () => {
           startDate={startDate}
         />
       </Box>
-      <HStack flexWrap="wrap">
+      <HStack flexWrap="wrap" order={2}>
         <TrendCountButton
-          colorPalette={(failedTasks?.total_entries ?? 0) === 0 ? "green" : "failed"}
-          count={failedTasks?.total_entries ?? 0}
+          colorPalette={failedTaskCount === 0 ? "green" : "failed"}
+          count={failedTaskCount}
           endDate={endDate}
           events={(failedTasks?.task_instances ?? []).map((ti) => ({
             timestamp: ti.start_date ?? ti.logical_date,
           }))}
           isLoading={isLoading}
-          label={translate("overview.buttons.failedTask", { count: failedTasks?.total_entries ?? 0 })}
+          label={translate("overview.buttons.failedTask", { count: failedTaskCount })}
           route={{
             pathname: "tasks",
-            search: "state=failed",
+            search: `${SearchParamsKeys.STATE}=failed`,
           }}
           startDate={startDate}
         />
@@ -111,17 +148,45 @@ export const Overview = () => {
           label={translate("overview.buttons.failedRun", { count: failedRuns?.total_entries ?? 0 })}
           route={{
             pathname: "runs",
-            search: "state=failed",
+            search: `${SearchParamsKeys.STATE}=failed`,
           }}
           startDate={startDate}
         />
       </HStack>
-      <HStack alignItems="flex-start" flexWrap="wrap">
-        <Box borderRadius={4} borderStyle="solid" borderWidth={1} p={2} width="350px">
+      <HStack alignItems="flex-start" flexWrap="wrap" order={3}>
+        <Box
+          borderRadius={4}
+          borderStyle="solid"
+          borderWidth={1}
+          flex="1 1 520px"
+          maxWidth="900px"
+          minWidth="320px"
+          p={2}
+        >
           {isLoadingRuns ? (
-            <Skeleton height="200px" w="full" />
+            <Skeleton height="310px" w="full" />
           ) : (
-            <DurationChart entries={gridRuns?.slice().reverse()} kind="Dag Run" />
+            <DurationChart
+              // oxlint-disable-next-line unicorn/prefer-spread -- a spread would drop the optional chain
+              entries={gridRuns?.slice().reverse()}
+              isAutoRefreshing={isAutoRefreshing}
+              kind="Dag Run"
+            />
+          )}
+        </Box>
+        <Box
+          borderRadius={4}
+          borderStyle="solid"
+          borderWidth={1}
+          flex="1 1 520px"
+          maxWidth="900px"
+          minWidth="320px"
+          p={2}
+        >
+          {isLoadingSlowestTaskInstances ? (
+            <Skeleton height="380px" w="full" />
+          ) : (
+            <SlowestTaskInstancesChart taskInstances={slowestTaskInstancesData?.task_instances ?? []} />
           )}
         </Box>
         {assetEventsData && assetEventsData.total_entries > 0 ? (
@@ -134,9 +199,19 @@ export const Overview = () => {
           />
         ) : undefined}
       </HStack>
-      <Suspense fallback={<Skeleton height="100px" width="full" />}>
-        <FailedLogs failedTasks={failedTasks} />
-      </Suspense>
-    </Box>
+      {dagId === undefined ? undefined : (
+        <Box css={{ "&:empty": { display: "none" } }} order={4}>
+          <DagDeadlines dagId={dagId} />
+        </Box>
+      )}
+      <Box css={{ "&:empty": { display: "none" } }} order={5}>
+        <Suspense fallback={<Skeleton height="100px" width="full" />}>
+          <FailedLogs failedTasks={failedTasks} />
+        </Suspense>
+      </Box>
+      {dagOverviewReactPlugins.map((plugin) => (
+        <ReactPlugin key={plugin.name} reactApp={plugin} />
+      ))}
+    </VStack>
   );
 };

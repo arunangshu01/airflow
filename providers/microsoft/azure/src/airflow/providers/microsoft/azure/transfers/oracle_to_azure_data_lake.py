@@ -23,12 +23,12 @@ from collections.abc import Sequence
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Literal
 
+from airflow.providers.common.compat.sdk import BaseOperator
 from airflow.providers.microsoft.azure.hooks.data_lake import AzureDataLakeHook
-from airflow.providers.microsoft.azure.version_compat import BaseOperator
 from airflow.providers.oracle.hooks.oracle import OracleHook
 
 if TYPE_CHECKING:
-    from airflow.utils.context import Context
+    from airflow.sdk import Context
 
 
 class OracleToAzureDataLakeOperator(BaseOperator):
@@ -48,7 +48,13 @@ class OracleToAzureDataLakeOperator(BaseOperator):
        It can take on any of the csv.QUOTE_* constants.
     """
 
-    template_fields: Sequence[str] = ("filename", "sql", "sql_params")
+    template_fields: Sequence[str] = (
+        "filename",
+        "sql",
+        "sql_params",
+        "azure_data_lake_conn_id",
+        "oracle_conn_id",
+    )
     template_fields_renderers = {"sql_params": "py"}
     ui_color = "#e08c8c"
 

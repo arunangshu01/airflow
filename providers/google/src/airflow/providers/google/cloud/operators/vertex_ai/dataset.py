@@ -26,7 +26,7 @@ from google.api_core.exceptions import NotFound
 from google.api_core.gapic_v1.method import DEFAULT, _MethodDefault
 from google.cloud.aiplatform_v1.types import Dataset, ExportDataConfig, ImportDataConfig
 
-from airflow.exceptions import AirflowException
+from airflow.providers.common.compat.sdk import AirflowException
 from airflow.providers.google.cloud.hooks.vertex_ai.dataset import DatasetHook
 from airflow.providers.google.cloud.links.vertex_ai import VertexAIDatasetLink, VertexAIDatasetListLink
 from airflow.providers.google.cloud.operators.cloud_base import GoogleCloudBaseOperator
@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from google.api_core.retry import Retry
     from google.protobuf.field_mask_pb2 import FieldMask
 
-    from airflow.utils.context import Context
+    from airflow.providers.common.compat.sdk import Context
 
 
 class CreateDatasetOperator(GoogleCloudBaseOperator):
@@ -60,7 +60,7 @@ class CreateDatasetOperator(GoogleCloudBaseOperator):
         account from the list granting this role to the originating account (templated).
     """
 
-    template_fields = ("region", "project_id", "impersonation_chain")
+    template_fields: Sequence[str] = ("region", "project_id", "impersonation_chain", "gcp_conn_id")
     operator_extra_links = (VertexAIDatasetLink(),)
 
     def __init__(
@@ -140,7 +140,13 @@ class GetDatasetOperator(GoogleCloudBaseOperator):
         account from the list granting this role to the originating account (templated).
     """
 
-    template_fields = ("region", "dataset_id", "project_id", "impersonation_chain")
+    template_fields: Sequence[str] = (
+        "region",
+        "dataset_id",
+        "project_id",
+        "impersonation_chain",
+        "gcp_conn_id",
+    )
     operator_extra_links = (VertexAIDatasetLink(),)
 
     def __init__(
@@ -220,7 +226,13 @@ class DeleteDatasetOperator(GoogleCloudBaseOperator):
         account from the list granting this role to the originating account (templated).
     """
 
-    template_fields = ("region", "dataset_id", "project_id", "impersonation_chain")
+    template_fields: Sequence[str] = (
+        "region",
+        "dataset_id",
+        "project_id",
+        "impersonation_chain",
+        "gcp_conn_id",
+    )
 
     def __init__(
         self,
@@ -289,7 +301,13 @@ class ExportDataOperator(GoogleCloudBaseOperator):
         account from the list granting this role to the originating account (templated).
     """
 
-    template_fields = ("region", "dataset_id", "project_id", "impersonation_chain")
+    template_fields: Sequence[str] = (
+        "region",
+        "dataset_id",
+        "project_id",
+        "impersonation_chain",
+        "gcp_conn_id",
+    )
 
     def __init__(
         self,
@@ -374,7 +392,13 @@ class ImportDataOperator(GoogleCloudBaseOperator, DatasetImportDataResultsCheckH
     :param raise_for_empty_result: Raise an error if no additional data has been populated after the import.
     """
 
-    template_fields = ("region", "dataset_id", "project_id", "impersonation_chain")
+    template_fields: Sequence[str] = (
+        "region",
+        "dataset_id",
+        "project_id",
+        "impersonation_chain",
+        "gcp_conn_id",
+    )
 
     def __init__(
         self,
@@ -473,7 +497,7 @@ class ListDatasetsOperator(GoogleCloudBaseOperator):
         account from the list granting this role to the originating account (templated).
     """
 
-    template_fields = ("region", "project_id", "impersonation_chain")
+    template_fields: Sequence[str] = ("region", "project_id", "impersonation_chain", "gcp_conn_id")
     operator_extra_links = (VertexAIDatasetListLink(),)
 
     def __init__(
@@ -557,7 +581,13 @@ class UpdateDatasetOperator(GoogleCloudBaseOperator):
         account from the list granting this role to the originating account (templated).
     """
 
-    template_fields = ("region", "dataset_id", "project_id", "impersonation_chain")
+    template_fields: Sequence[str] = (
+        "region",
+        "dataset_id",
+        "project_id",
+        "impersonation_chain",
+        "gcp_conn_id",
+    )
 
     def __init__(
         self,

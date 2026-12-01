@@ -37,12 +37,16 @@ config_kwargs: dict
     The kwargs used for initializing the SparkConf object. This overrides
     the spark configuration options set in the connection.
 
+You can use :ref:`Jinja templating <concepts:jinja-templating>` with the ``conn_id`` and
+``config_kwargs`` parameters, which allows you to dynamically determine values, for example
+``config_kwargs={"spark.app.name": "app-{{ ds }}"}``.
+
 
 Example
 -------
 
 The following example shows how to use the ``@task.pyspark`` decorator. Note
-that the ``spark`` and ``sc`` objects are injected into the function.
+that the ``spark`` object is injected into the function.
 
 .. exampleinclude:: /../tests/system/apache/spark/example_pyspark.py
     :language: python

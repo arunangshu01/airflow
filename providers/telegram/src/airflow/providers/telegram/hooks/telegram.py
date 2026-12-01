@@ -25,8 +25,7 @@ from typing import Any
 import telegram
 import tenacity
 
-from airflow.exceptions import AirflowException
-from airflow.providers.telegram.version_compat import BaseHook
+from airflow.providers.common.compat.sdk import AirflowException, BaseHook
 
 
 class TelegramHook(BaseHook):
@@ -81,7 +80,7 @@ class TelegramHook(BaseHook):
     def get_ui_field_behaviour(cls) -> dict[str, Any]:
         """Return custom field behaviour."""
         return {
-            "hidden_fields": ["schema", "extra", "login", "port", "extra"],
+            "hidden_fields": ["schema", "extra", "login", "port"],
             "relabeling": {},
         }
 

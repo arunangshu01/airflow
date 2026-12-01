@@ -32,7 +32,8 @@ def apply_function(message):
 
 # Define a trigger that listens to an external message queue (Apache Kafka in this case)
 trigger = MessageQueueTrigger(
-    queue="kafka://localhost:9092/test",
+    scheme="kafka",
+    topics=["test1, test2"],
     apply_function="example_dag_message_queue_trigger.apply_function",
 )
 
@@ -46,5 +47,5 @@ with DAG(dag_id="example_kafka_watcher_2", schedule=[asset]) as dag:
 
 from tests_common.test_utils.system_tests import get_test_run  # noqa: E402
 
-# Needed to run the example DAG with pytest (see: tests/system/README.md#run_via_pytest)
+# Needed to run the example DAG with pytest (see: contributing-docs/testing/system_tests.rst)
 test_run = get_test_run(dag)

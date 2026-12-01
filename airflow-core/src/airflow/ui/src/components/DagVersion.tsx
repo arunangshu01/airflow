@@ -21,8 +21,9 @@ import { useTranslation } from "react-i18next";
 
 import type { DagVersionResponse } from "openapi/requests/types.gen";
 
+import { Tooltip } from "src/system-components";
+
 import Time from "./Time";
-import { Tooltip } from "./ui";
 
 export const DagVersion = ({ version }: { readonly version: DagVersionResponse | null | undefined }) => {
   const { t: translate } = useTranslation("components");
@@ -33,7 +34,9 @@ export const DagVersion = ({ version }: { readonly version: DagVersionResponse |
 
   return (
     <Tooltip content={<Time datetime={version.created_at} />}>
-      <Text as="span">{translate("versionSelect.versionCode", { versionCode: version.version_number })}</Text>
+      <Text as="span" data-testid="dag-version">
+        {translate("versionSelect.versionCode", { versionCode: version.version_number })}
+      </Text>
     </Tooltip>
   );
 };

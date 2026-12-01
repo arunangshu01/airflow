@@ -28,10 +28,10 @@ from __future__ import annotations
 
 import logging
 import os
-from functools import cached_property
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from asgiref.sync import sync_to_async
+from azure.core.credentials import AzureSasCredential
 from azure.core.exceptions import HttpResponseError, ResourceExistsError, ResourceNotFoundError
 from azure.identity import ClientSecretCredential
 from azure.identity.aio import (
@@ -45,14 +45,14 @@ from azure.storage.blob.aio import (
     ContainerClient as AsyncContainerClient,
 )
 
-from airflow.exceptions import AirflowException
+from airflow.providers.common.compat.connection import get_async_connection
+from airflow.providers.common.compat.sdk import AirflowException, BaseHook
 from airflow.providers.microsoft.azure.utils import (
     add_managed_identity_connection_widgets,
     get_async_default_azure_credential,
     get_sync_default_azure_credential,
     parse_blob_account_url,
 )
-from airflow.providers.microsoft.azure.version_compat import BaseHook
 
 if TYPE_CHECKING:
     from azure.core.credentials import TokenCredential
@@ -137,6 +137,7 @@ class WasbHook(BaseHook):
         super().__init__()
         self.conn_id = wasb_conn_id
         self.public_read = public_read
+        self._blob_service_client: AsyncBlobServiceClient | BlobServiceClient | None = None
 
         logger = logging.getLogger("azure.core.pipeline.policies.http_logging_policy")
         try:
@@ -154,10 +155,17 @@ class WasbHook(BaseHook):
             return extra_dict[field_name] or None
         return extra_dict.get(f"{prefix}{field_name}") or None
 
-    @cached_property
-    def blob_service_client(self) -> BlobServiceClient:
+    @property
+    def blob_service_client(self) -> AsyncBlobServiceClient | BlobServiceClient:
         """Return the BlobServiceClient object (cached)."""
-        return self.get_conn()
+        if self._blob_service_client is None:
+            self._blob_service_client = self.get_conn()
+        return self._blob_service_client
+
+    @blob_service_client.setter
+    def blob_service_client(self, client: AsyncBlobServiceClient) -> None:
+        """Set the cached BlobServiceClient object."""
+        self._blob_service_client = client
 
     def get_conn(self) -> BlobServiceClient:
         """Return the BlobServiceClient object."""
@@ -197,7 +205,9 @@ class WasbHook(BaseHook):
         if sas_token:
             if sas_token.startswith("https"):
                 return BlobServiceClient(account_url=sas_token, **extra)
-            return BlobServiceClient(account_url=f"{account_url.rstrip('/')}/{sas_token}", **extra)
+            return BlobServiceClient(
+                account_url=account_url, credential=AzureSasCredential(sas_token), **extra
+            )
 
         # Fall back to old auth (password) or use managed identity if not provided.
         credential: str | TokenCredential | None = conn.password
@@ -220,13 +230,12 @@ class WasbHook(BaseHook):
             **extra,
         )
 
-    # TODO: rework the interface as it might also return AsyncContainerClient
-    def _get_container_client(self, container_name: str) -> ContainerClient:
+    def _get_container_client(self, container_name: str) -> AsyncContainerClient | ContainerClient:
         """
         Instantiate a container client.
 
         :param container_name: The name of the container
-        :return: ContainerClient
+        :return: AsyncContainerClient | ContainerClient
         """
         return self.blob_service_client.get_container_client(container_name)
 
@@ -266,6 +275,23 @@ class WasbHook(BaseHook):
         blobs = self.get_blobs_list(container_name=container_name, prefix=prefix, **kwargs)
         return bool(blobs)
 
+    def check_for_container(self, container_name: str) -> bool:
+        """
+        Check if a container exists on Azure Blob Storage.
+
+        :param container_name: Name of the container.
+        :return: True if the container exists, False otherwise.
+        """
+        container = self._get_container_client(container_name)
+        self.check_for_variable_type("container", container, ContainerClient)
+        return cast("ContainerClient", container).exists()
+
+    def check_for_variable_type(self, variable_name: str, container: Any, expected_type: type[Any]) -> None:
+        if not isinstance(container, expected_type):
+            raise TypeError(
+                f"{variable_name} for {self.__class__.__name__} must be {expected_type.__name__}, got {type(container).__name__}"
+            )
+
     def get_blobs_list(
         self,
         container_name: str,
@@ -286,6 +312,9 @@ class WasbHook(BaseHook):
         :param delimiter: filters objects based on the delimiter (for e.g '.csv')
         """
         container = self._get_container_client(container_name)
+        self.check_for_variable_type("container", container, ContainerClient)
+        container = cast("ContainerClient", container)
+
         blob_list = []
         blobs = container.walk_blobs(name_starts_with=prefix, include=include, delimiter=delimiter, **kwargs)
         for blob in blobs:
@@ -312,8 +341,12 @@ class WasbHook(BaseHook):
         :param delimiter: filters objects based on the delimiter (for e.g '.csv')
         """
         container = self._get_container_client(container_name)
+        self.check_for_variable_type("container", container, ContainerClient)
+        container = cast("ContainerClient", container)
+
         blob_list = []
         blobs = container.list_blobs(name_starts_with=prefix, include=include, **kwargs)
+
         for blob in blobs:
             if blob.name.endswith(endswith):
                 blob_list.append(blob.name)
@@ -441,6 +474,102 @@ class WasbHook(BaseHook):
         blob_client = self._get_blob_client(container_name, blob_name)
         # TODO: rework the interface as it might also return Awaitable
         return blob_client.download_blob(offset=offset, length=length, **kwargs)  # type: ignore[return-value]
+
+    def _sync_to_local_dir_delete_stale_local_files(
+        self, current_wasb_objects: list[Path], local_dir: Path
+    ) -> None:
+        current_wasb_keys = {key.resolve() for key in current_wasb_objects}
+
+        for item in local_dir.rglob("*"):
+            if item.is_file() and item.resolve() not in current_wasb_keys:
+                self.log.debug("Deleting stale local file: %s", item)
+                item.unlink()
+        for root, dirs, _ in os.walk(local_dir, topdown=False):
+            for d in dirs:
+                dir_path = os.path.join(root, d)
+                if not os.listdir(dir_path):
+                    self.log.debug("Deleting stale empty directory: %s", dir_path)
+                    os.rmdir(dir_path)
+
+    def _sync_to_local_dir_if_changed(
+        self, container_name: str, blob: BlobProperties, local_target_path: Path
+    ) -> None:
+        should_download = False
+        download_logs: list[str] = []
+        download_log_params: list[Any] = []
+
+        if not local_target_path.exists():
+            should_download = True
+            download_logs.append("Local file %s does not exist.")
+            download_log_params.append(local_target_path)
+        else:
+            local_stats = local_target_path.stat()
+            if blob.size != local_stats.st_size:
+                should_download = True
+                download_logs.append("Blob size (%s) and local file size (%s) differ.")
+                download_log_params.extend([blob.size, local_stats.st_size])
+
+            blob_last_modified = blob.last_modified
+            if blob_last_modified and local_stats.st_mtime < blob_last_modified.timestamp():
+                should_download = True
+                download_logs.append("Blob last modified (%s) and local file last modified (%s) differ.")
+                download_log_params.extend([blob_last_modified.timestamp(), local_stats.st_mtime])
+
+        if should_download:
+            self.get_file(
+                file_path=str(local_target_path),
+                container_name=container_name,
+                blob_name=blob.name,
+            )
+            download_logs.append("Downloaded %s to %s")
+            download_log_params.extend([blob.name, local_target_path.as_posix()])
+            self.log.debug(" ".join(download_logs), *download_log_params)
+        else:
+            self.log.debug(
+                "Local file %s is up-to-date with blob %s. Skipping download.",
+                local_target_path.as_posix(),
+                blob.name,
+            )
+
+    def sync_to_local_dir(
+        self,
+        container_name: str,
+        local_dir: Path,
+        prefix: str | None = None,
+        delete_stale: bool = True,
+    ) -> None:
+        """Download files from an Azure Blob Storage container to a local directory."""
+        self.log.debug("Downloading data from wasb://%s/%s to %s", container_name, prefix, local_dir)
+
+        local_wasb_objects: list[Path] = []
+        container = self._get_container_client(container_name)
+        self.check_for_variable_type("container", container, ContainerClient)
+        container = cast("ContainerClient", container)
+
+        local_dir_resolved = local_dir.resolve()
+        list_prefix = f"{prefix.rstrip('/')}/" if prefix else prefix
+        for blob in container.list_blobs(name_starts_with=list_prefix):
+            if blob.name.endswith("/"):
+                continue
+            blob_path = Path(blob.name)
+            if prefix:
+                local_target_path = local_dir.joinpath(blob_path.relative_to(prefix))
+            else:
+                local_target_path = local_dir.joinpath(blob_path)
+            if not local_target_path.resolve().is_relative_to(local_dir_resolved):
+                raise ValueError(f"Blob name {blob.name!r} resolves outside local directory {local_dir}")
+            if not local_target_path.parent.exists():
+                local_target_path.parent.mkdir(parents=True, exist_ok=True)
+                self.log.debug("Created local directory: %s", local_target_path.parent)
+            self._sync_to_local_dir_if_changed(
+                container_name=container_name, blob=blob, local_target_path=local_target_path
+            )
+            local_wasb_objects.append(local_target_path)
+
+        if delete_stale:
+            self._sync_to_local_dir_delete_stale_local_files(
+                current_wasb_objects=local_wasb_objects, local_dir=local_dir
+            )
 
     def create_container(self, container_name: str) -> None:
         """
@@ -591,21 +720,25 @@ class WasbAsyncHook(WasbHook):
         """Initialize the hook instance."""
         self.conn_id = wasb_conn_id
         self.public_read = public_read
-        self.blob_service_client: AsyncBlobServiceClient = None  # type: ignore
+        self._blob_service_client: AsyncBlobServiceClient | BlobServiceClient | None = None
 
     async def get_async_conn(self) -> AsyncBlobServiceClient:
         """Return the Async BlobServiceClient object."""
-        if self.blob_service_client is not None:
-            return self.blob_service_client
+        if self._blob_service_client is not None:
+            self.check_for_variable_type(
+                "self._blob_service_client", self._blob_service_client, AsyncBlobServiceClient
+            )
+            self._blob_service_client = cast("AsyncBlobServiceClient", self._blob_service_client)
+            return self._blob_service_client
 
-        conn = await sync_to_async(self.get_connection)(self.conn_id)
+        conn = await get_async_connection(self.conn_id)
         extra = conn.extra_dejson or {}
         client_secret_auth_config = extra.pop("client_secret_auth_config", {})
 
         connection_string = self._get_field(extra, "connection_string")
         if connection_string:
             # connection_string auth takes priority
-            self.blob_service_client = AsyncBlobServiceClient.from_connection_string(
+            self.blob_service_client: AsyncBlobServiceClient = AsyncBlobServiceClient.from_connection_string(
                 connection_string, **extra
             )
             return self.blob_service_client
@@ -649,7 +782,7 @@ class WasbAsyncHook(WasbHook):
                 self.blob_service_client = AsyncBlobServiceClient(account_url=sas_token, **extra)
             else:
                 self.blob_service_client = AsyncBlobServiceClient(
-                    account_url=f"{account_url.rstrip('/')}/{sas_token}", **extra
+                    account_url=account_url, credential=AzureSasCredential(sas_token), **extra
                 )
             return self.blob_service_client
 
@@ -703,18 +836,6 @@ class WasbAsyncHook(WasbHook):
             return False
         return True
 
-    # TODO: rework the interface as in parent Hook it returns ContainerClient
-    def _get_container_client(self, container_name: str) -> AsyncContainerClient:  # type: ignore[override]
-        """
-        Instantiate a container client.
-
-        :param container_name: the name of the container
-        """
-        if self.blob_service_client is None:
-            raise AirflowException("BlobServiceClient is not initialized")
-
-        return self.blob_service_client.get_container_client(container_name)
-
     async def get_blobs_list_async(
         self,
         container_name: str,
@@ -735,6 +856,9 @@ class WasbAsyncHook(WasbHook):
         :param delimiter: filters objects based on the delimiter (for e.g '.csv')
         """
         container = self._get_container_client(container_name)
+        container = cast("AsyncContainerClient", container)
+        self.check_for_variable_type("container", container, AsyncContainerClient)
+
         blob_list: list[BlobProperties | BlobPrefix] = []
         blobs = container.walk_blobs(name_starts_with=prefix, include=include, delimiter=delimiter, **kwargs)
         async for blob in blobs:

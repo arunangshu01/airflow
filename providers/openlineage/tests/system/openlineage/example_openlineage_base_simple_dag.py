@@ -30,8 +30,14 @@ from datetime import datetime
 from airflow import DAG
 from airflow.providers.standard.operators.python import PythonOperator
 
+from system.openlineage.constants import DEFAULT_DAGRUN_TIMEOUT
 from system.openlineage.expected_events import get_expected_event_file_path
 from system.openlineage.operator import OpenLineageTestOperator
+
+try:
+    from airflow.sdk import chain
+except ImportError:
+    from airflow.models.baseoperator import chain  # type: ignore[no-redef]
 
 
 def do_nothing():
@@ -41,6 +47,7 @@ def do_nothing():
 DAG_ID = "openlineage_base_simple_dag"
 
 with DAG(
+    dagrun_timeout=DEFAULT_DAGRUN_TIMEOUT,
     dag_id=DAG_ID,
     start_date=datetime(2021, 1, 1),
     schedule=None,
@@ -53,10 +60,10 @@ with DAG(
         task_id="check_events", file_path=get_expected_event_file_path(DAG_ID)
     )
 
-    do_nothing_task >> check_events
+    chain(do_nothing_task, check_events)
 
 
 from tests_common.test_utils.system_tests import get_test_run  # noqa: E402
 
-# Needed to run the example DAG with pytest (see: tests/system/README.md#run_via_pytest)
+# Needed to run the example DAG with pytest (see: contributing-docs/testing/system_tests.rst)
 test_run = get_test_run(dag)

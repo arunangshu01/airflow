@@ -17,45 +17,74 @@
  * under the License.
  */
 import { useToken } from "@chakra-ui/react";
-import { ReactFlow, Controls, Background, MiniMap, type Node as ReactFlowNode } from "@xyflow/react";
+import { Background, Controls, MiniMap, ReactFlow, type Node as ReactFlowNode } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { useParams } from "react-router-dom";
+import { useLocalStorage } from "usehooks-ts";
 
 import type { AssetResponse } from "openapi/requests/types.gen";
+
+import type { Direction } from "src/components/Graph/DirectionDropdown";
 import { DownloadButton } from "src/components/Graph/DownloadButton";
 import { edgeTypes, nodeTypes } from "src/components/Graph/graphTypes";
-import type { CustomNodeProps } from "src/components/Graph/reactflowUtils";
+import { getGatePathEdgeIdsForSelection, type CustomNodeProps } from "src/components/Graph/reactflowUtils";
 import { useGraphLayout } from "src/components/Graph/useGraphLayout";
-import { useColorMode } from "src/context/colorMode";
-import { useDependencyGraph } from "src/queries/useDependencyGraph";
 
-export const AssetGraph = ({ asset }: { readonly asset?: AssetResponse }) => {
+import { directionKey } from "src/constants/localStorage";
+import { useColorMode } from "src/context/colorMode";
+import { useDefaultGraphDirection } from "src/hooks/useUserSettings";
+import { useDependencyGraph } from "src/queries/useDependencyGraph";
+import { getReactFlowThemeStyle } from "src/theme";
+
+export const AssetGraph = ({
+  asset,
+  dependencyType = "scheduling",
+}: {
+  readonly asset?: AssetResponse;
+  readonly dependencyType?: "data" | "scheduling";
+}) => {
   const { assetId } = useParams();
   const { colorMode = "light" } = useColorMode();
 
-  const { data = { edges: [], nodes: [] } } = useDependencyGraph(`asset:${assetId}`);
+  // Fetch graph data from backend - filtering is done server-side
+  const { data: graphData = { edges: [], nodes: [] } } = useDependencyGraph(`asset:${assetId}`, {
+    dependencyType,
+  });
 
-  const { data: graphData } = useGraphLayout({
-    ...data,
-    direction: "RIGHT",
+  const [defaultDirection] = useDefaultGraphDirection();
+  const [direction] = useLocalStorage<Direction>(directionKey(assetId ?? ""), defaultDirection);
+
+  const { data: layoutData } = useGraphLayout({
+    ...graphData,
+    direction,
     openGroupIds: [],
   });
 
-  const nodes = graphData?.nodes.map((node) =>
-    node.id === `asset:${assetId}` ? { ...node, data: { ...node.data, isSelected: true } } : node,
-  );
-
-  const [selectedDarkColor, selectedLightColor] = useToken("colors", ["gray.200", "gray.800"]);
+  const [selectedDarkColor, selectedLightColor] = useToken("colors", ["bg.muted", "bg.emphasized"]);
 
   const selectedColor = colorMode === "dark" ? selectedDarkColor : selectedLightColor;
 
-  const edges = (graphData?.edges ?? []).map((edge) => ({
+  const isNodeSelected = (nodeId: string) => nodeId === `asset:${assetId}`;
+
+  const nodes = layoutData?.nodes.map((node) =>
+    isNodeSelected(node.id) ? { ...node, data: { ...node.data, isSelected: true } } : node,
+  );
+
+  const gatePathEdgeIds = layoutData
+    ? getGatePathEdgeIdsForSelection(layoutData.nodes, layoutData.edges, isNodeSelected)
+    : new Set<string>();
+
+  const edges = (layoutData?.edges ?? []).map((edge) => ({
     ...edge,
     data: {
       ...edge.data,
       rest: {
         ...edge.data?.rest,
-        isSelected: `asset:${asset?.id}` === edge.source || `asset:${asset?.id}` === edge.target,
+        edgeType: dependencyType,
+        isSelected:
+          `asset:${asset?.id}` === edge.source ||
+          `asset:${asset?.id}` === edge.target ||
+          gatePathEdgeIds.has(edge.id),
       },
     },
   }));
@@ -74,9 +103,12 @@ export const AssetGraph = ({ asset }: { readonly asset?: AssetResponse }) => {
       nodesDraggable={false}
       nodeTypes={nodeTypes}
       onlyRenderVisibleElements
+      style={getReactFlowThemeStyle(colorMode)}
     >
       <Background />
-      <Controls showInteractive={false} />
+      <Controls showInteractive={false}>
+        <DownloadButton name={asset?.name ?? asset?.uri ?? "asset"} />
+      </Controls>
       <MiniMap
         nodeStrokeColor={(node: ReactFlowNode<CustomNodeProps>) =>
           node.data.isSelected && selectedColor !== undefined ? selectedColor : ""
@@ -85,7 +117,6 @@ export const AssetGraph = ({ asset }: { readonly asset?: AssetResponse }) => {
         pannable
         zoomable
       />
-      <DownloadButton name={asset?.name ?? asset?.uri ?? "asset"} />
     </ReactFlow>
   );
 };

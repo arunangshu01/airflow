@@ -17,19 +17,29 @@
 from __future__ import annotations
 
 import importlib
+import subprocess
+import sys
+import textwrap
 
 
 def test_airflow_sdk_exports_exist():
     """
-    Ensure that all names declared in airflow.sdk.__all__ are present as attributes on the module.
+    Ensure every name in airflow.sdk.__all__ resolves through the lazy ``__getattr__``.
+
+    This runs in a subprocess because in a shared test process, a submodule export
+    (e.g. ``lineage``) may already be bound on the package as an import side effect,
+    which would mask a broken lazy-import entry.
     """
-    sdk = importlib.import_module("airflow.sdk")
-    # Provide literal attribute for testing since it's declared in __all__
-    template_mod = importlib.import_module("airflow.sdk.definitions.template")
-    setattr(sdk, "literal", getattr(template_mod, "literal"))
-    public_names = getattr(sdk, "__all__", [])
-    missing = [name for name in public_names if not hasattr(sdk, name)]
-    assert not missing, f"Missing exports in airflow.sdk: {missing}"
+    code = textwrap.dedent(
+        """
+        import airflow.sdk as sdk
+
+        missing = [name for name in sdk.__all__ if not hasattr(sdk, name)]
+        assert not missing, f"Missing exports in airflow.sdk: {missing}"
+        """
+    )
+    result = subprocess.run([sys.executable, "-c", code], check=False, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
 
 
 def test_airflow_sdk_no_unexpected_exports():
@@ -42,17 +52,32 @@ def test_airflow_sdk_no_unexpected_exports():
     ignore = {
         "__getattr__",
         "__lazy_imports",
-        "SecretCache",
         "TYPE_CHECKING",
+        "SecretCache",
         "annotations",
         "api",
         "bases",
+        "configuration",
+        "coordinators",
+        "crypto",
         "definitions",
-        "execution_time",
-        "io",
-        "log",
         "exceptions",
+        "execution_time",
+        "importers",
+        "io",
+        "lineage",
+        "listener",
+        "log",
+        "module_loading",
+        "observability",
+        "plugins_manager",
+        "providers_manager_runtime",
+        "secrets_masker",
+        "serde",
         "timezone",
+        "types",
+        "state",
+        "yaml",
     }
     unexpected = actual - public - ignore
     assert not unexpected, f"Unexpected exports in airflow.sdk: {sorted(unexpected)}"
@@ -66,7 +91,7 @@ def test_lazy_imports_match_public_api():
     import airflow.sdk as sdk
 
     lazy = getattr(sdk, "__lazy_imports", {})
-    expected = set(getattr(sdk, "__all__", [])) - {"__version__", "literal"}
+    expected = set(getattr(sdk, "__all__", [])) - {"__version__"}
     ignore = {"SecretCache"}
     actual = set(lazy.keys())
     missing = expected - actual

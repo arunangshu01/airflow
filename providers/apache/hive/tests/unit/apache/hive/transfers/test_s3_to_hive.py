@@ -29,8 +29,8 @@ from unittest import mock
 
 import pytest
 
-from airflow.exceptions import AirflowException
 from airflow.providers.apache.hive.transfers.s3_to_hive import S3ToHiveOperator, uncompress_file
+from airflow.providers.common.compat.sdk import AirflowException
 
 import tests_common.test_utils.file_loading
 
@@ -223,7 +223,9 @@ class TestS3ToHiveTransfer:
             # against expected file output
 
             tests_common.test_utils.file_loading.load_file_from_resources.side_effect = (
-                lambda *args, **kwargs: self._load_file_side_effect(args, op_fn, ext)
+                lambda *args, _op_fn=op_fn, _ext=ext, **kwargs: self._load_file_side_effect(
+                    args, _op_fn, _ext
+                )
             )
             # Execute S3ToHiveTransfer
             s32hive = S3ToHiveOperator(**self.kwargs)

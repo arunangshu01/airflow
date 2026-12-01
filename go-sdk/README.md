@@ -17,99 +17,170 @@
  under the License.
  -->
 
-# 🚧 Apache Airflow Go Task SDK 🚧
+# Airflow Go SDK
 
-> [!NOTE]
-> This Golang SDK is under active development and is not ready for prime-time yet.
+Write Apache Airflow Dags and tasks in Go.
 
-This README is primarily aimed at developers working _on_ the Go-SDK itself. Users wishing to write Airflow tasks in Go should look at the reference docs, but those don't exist yet.
+Requires Go 1.25 or later.
 
-## How It Works
-
-The Go SDK uses the Task Execution Interface (TEI or Task API) introduced in AIP-72 with Airflow 3.0.0.
-
-The Task API however does not provide a means to get the `ExecuteTaskWorkload` to the go worker itself. For the short term, we make use of [gopher-celery](https://github.com/marselester/gopher-celery) to get tasks from a Redis broker. Longer term we will likely need to stabilize the Edge Executor API and write a go client for that.
-
-Since Go is a compiled language (putting aside projects such as [YAEGI](https://github.com/traefik/yaegi) that allow go to be interpreted) all tasks must be a) compiled in to the binary, and b) "registered" inside the worker process in order to be executed.
-
-## Quick Testing Setup
-
-The Go SDK currently works with Airflow's Celery Executor setup. Here's how to get started:
-
-### Prerequisites
-
-- Go 1.21 or later
-- Docker and Docker Compose (for Breeze)
-- Redis (for Celery broker)
-
-### Step 1: Start Airflow with Celery Executor
-
-Start Breeze with Celery executor:
+## Installation
 
 ```bash
-breeze start-airflow --backend postgres --executor CeleryExecutor --load-example-dags
+go get github.com/apache/airflow/go-sdk/airflow
+go get -tool github.com/apache/airflow/go-sdk/cmd/airflow-go-pack
 ```
 
-This will start:
+## Quick start
 
-- Airflow API Server on `http://localhost:28080`
-- Celery workers (we will not utilise this)
-- Redis broker on `localhost:26379`
-- Loads the example DAGs
+Declare a Dag in `main.go`:
 
-### Step 2: Stop the Celery Worker
+```go
+package main
 
-We want to run the go workers instead of running the Celery ones. So in `breeze`, press CTRL+C to
-stop the Celery workers.
+import (
+    "log"
 
-### Step 3: Run the Go SDK Worker
+    "github.com/apache/airflow/go-sdk/airflow"
+)
 
-From the `go-sdk` directory, run the example worker:
+func extract(airflow.Context) (int, error) {
+    return 42, nil
+}
+
+func report(actx airflow.Context, rows int) error {
+    actx.Logger().InfoContext(actx, "extracted rows", "rows", rows)
+    return nil
+}
+
+func main() {
+    dag := airflow.Dag("go_hello", airflow.DagSpec{Schedule: "@daily", Queue: "golang"})
+
+    extracted := dag.Task(extract)
+    dag.Task(report, airflow.Inputs(extracted))
+
+    bundle := airflow.Bundle()
+    bundle.Register(dag)
+    if err := bundle.Serve(); err != nil {
+        log.Fatal(err)
+    }
+}
+```
+
+Build it into a bundle, a single executable:
 
 ```bash
-go run ./example/main.go run \
-  --broker-address=localhost:26379 \
-  --queues default \
-  --execution-api-url http://localhost:28080/execution
+go tool airflow-go-pack --output dist/go_hello .
 ```
 
-**Parameters explained:**
+Put `dist/go_hello` in a Dag bundle, such as the default `dags-folder` bundle, and send the `golang` queue to the
+Go coordinator in `airflow.cfg`:
 
-- `--broker-address=localhost:26379`: Redis broker address (default Celery broker)
-- `--queues default`: Queue name where Celery enqueues tasks
-- `--execution-api-url http://localhost:28080/execution`: Airflow's Task Execution API endpoint
+```ini
+[sdk]
+coordinators = {"go": {"classpath": "airflow.sdk.coordinators.executable.ExecutableCoordinator"}}
+queue_to_coordinator = {"golang": "go"}
+```
 
-### Step 4: Submit a Test Task
+Airflow reads the bundle like any other Dag file: `go_hello` shows up in the UI, runs on its schedule, and
+`report` receives the value `extract` returned.
 
-You can submit tasks through the Airflow UI for dag_id: `tutorial_dag`. The Go worker will pick up tasks from the Celery queue and execute them using the Task Execution Interface.
+## Learn more
 
-Observe the logs in the terminal where you run the test task.
+The [Go SDK guide][guide] covers:
 
-## Current state
+| Topic                                                                                         | Guide section                                  |
+| --------------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| Task inputs, options, order-only dependencies, task groups, branching, triggering another Dag | [Declaring a Dag in Go][declaring-a-dag-in-go] |
+| The `airflow.Context`, the `sdk.Client` and the task state store                              | [Writing tasks][writing-tasks]                 |
+| Building a bundle with `airflow-go-pack`, and cross-platform builds                           | [Building a bundle][building-a-bundle]         |
+| Where to deploy a bundle, and the `ExecutableCoordinator` options                             | [Deploying][deploying]                         |
+| What a Dag declared in Go cannot do yet                                                       | [Limitations][limitations]                     |
 
-This SDK currently will:
+See [`example/`](./example) for working projects.
 
-- Get tasks from Celery queue(s)
-- Run registered tasks (no support for dag versioning or loading of multiple different "bundles")
-- Heartbeat and report the final state of the final TI
-- Allow access to Variables
+[guide]: https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/language-sdks/go.html
+[declaring-a-dag-in-go]: https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/language-sdks/go.html#declaring-a-dag-in-go
+[writing-tasks]: https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/language-sdks/go.html#writing-tasks
+[building-a-bundle]: https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/language-sdks/go.html#building-a-bundle
+[deploying]: https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/language-sdks/go.html#deploying
+[limitations]: https://airflow.apache.org/docs/apache-airflow/stable/authoring-and-scheduling/language-sdks/go.html#limitations
 
-## Known missing features
+## Compatibility matrix
 
-A non-exhaustive list of features we have yet to implement
+Which Airflow TaskInstance states and capabilities this SDK supports. This table is generated from
+[`capabilities.yaml`](capabilities.yaml); the conformance dimensions are defined in the
+[Language SDK conformance spec](https://github.com/apache/airflow/blob/main/contributing-docs/30_new_language_sdk.rst).
+The minimum version applies to the current SDK source, while "Since" records when each capability
+first became available and can therefore be earlier than the current minimum.
+Do not edit the table by hand — edit `capabilities.yaml` and let the `update-go-sdk-readme-matrix`
+prek hook regenerate it.
 
-- Reading of Airflow Connections
-- Support for putting tasks into state other than success or failed/up-for-retry (deferred, failed-without-retries etc.)
-- HTTP Log server to view logs from in-progress tasks
-- Remote task logs (i.e. S3/GCS etc)
-- XCom reading/writing from API server
-- XCom reading/writing from other XCom backends
+<!-- BEGIN AUTO-GENERATED LANG-SDK COMPAT MATRIX -->
 
+*Min. Airflow version: 3.5.0 · supervisor schema: 2027-02-28*
 
-## Future Direction
+| Dimension | Tier | Supported | Since (Airflow) | Since (SDK) | Notes |
+|---|---|---|---|---|---|
+| **TaskInstance states** |  |  |  |  |  |
+| state: `success` | MUST | ✓ | 3.4.0 | 1.0.0 |  |
+| state: `failed` | MUST | ✓ | 3.4.0 | 1.0.0 |  |
+| state: `up_for_retry` | MUST | ✓ | 3.4.0 | 1.0.0 | RetryTask |
+| state: `skipped` | SHOULD | ✓ | 3.4.0 | 1.0.0 | airflow.TriggerDagRun with SkipWhenAlreadyExists only |
+| state: `deferred` | MAY | ✓ | 3.4.0 | 1.0.0 | airflow.TriggerDagRun with Deferrable only; resumes in the Go runtime |
+| state: `up_for_reschedule` | MAY | ✗ | – | – | runtime does not emit RescheduleTask yet |
+| state: `awaiting_input` | MAY | ✗ | – | – | runtime does not emit AwaitInputTask yet |
+| state: `removed` | MAY | ✓ | 3.4.0 | 1.0.0 |  |
+| **Task runtime** |  |  |  |  |  |
+| capability: `task-logging` | MUST | ✓ | 3.4.0 | 1.0.0 | slog records streamed over the logs socket |
+| capability: `xcom-read-write` | MUST | ✓ | 3.4.0 | 1.0.0 | PushXCom / GetXCom |
+| capability: `custom-xcom-backend` | MAY | ✓ | 3.5.0 | 1.0.0 | the supervisor runs the configured [core] xcom_backend |
+| capability: `connection-read` | MUST | ✓ | 3.4.0 | 1.0.0 | GetConnection |
+| capability: `variable-read-write` | MUST | ✓ | 3.4.0 | 1.0.0 |  |
+| capability: `self-contained-bundle` | MUST | ✓ | 3.4.0 | 1.0.0 | AFBNDL01 native binary via airflow-go-pack |
+| capability: `retry-policy` | MAY | ✗ | – | – | no task-facing retry-policy API yet |
+| capability: `task-state-store` | MAY | ✓ | 3.4.0 | 1.0.0 |  |
+| capability: `asset-state-store` | MAY | ✗ | – | – | no task-facing asset state-store API yet |
+| capability: `asset-event-emit` | MAY | ✗ | – | – | runtime does not emit asset events yet |
+| capability: `asset-event-read` | MAY | ✗ | – | – | no task-facing asset-event API yet |
+| capability: `object-store` | MAY | ✗ | – | – | no object-storage API yet |
+| capability: `listeners` | MAY | ✗ | – | – | no hook into the Python listener API, so a task emits no OpenLineage facets of its own |
+| **Dag definition** |  |  |  |  |  |
+| capability: `dag-definition-authoring` | SHOULD | ✓ | 3.4.0 | 1.0.0 | airflow.Dag |
+| capability: `dag-args` | MUST † | ✓ | 3.4.0 | 1.0.0 |  |
+| capability: `task-args` | MUST † | ✓ | 3.4.0 | 1.0.0 |  |
+| capability: `dag-params` | MUST † | ✗ | – | – |  |
+| capability: `dag-callbacks` | MAY † | ✗ | – | – |  |
+| capability: `explicit-dependencies` | MUST † | ✓ | 3.4.0 | 1.0.0 | Before / After |
+| capability: `edge-labels` | MAY † | ✓ | 3.4.0 | 1.0.0 | airflow.Label(text).On(task) |
+| capability: `taskflow-dependencies` | MUST † | ✓ | 3.4.0 | 1.0.0 |  |
+| capability: `task-group` | MAY † | ✓ | 3.4.0 | 1.0.0 | DagRef.TaskGroup |
+| capability: `task-loops` | MAY † | ✗ | – | – |  |
+| capability: `if-else-branching` | SHOULD † | ✓ | 3.4.0 | 1.0.0 | DagRef.If |
+| capability: `switch-case-branching` | SHOULD † | ✓ | 3.4.0 | 1.0.0 | DagRef.Switch |
+| capability: `trigger-dag-run` | MAY † | ✓ | 3.4.0 | 1.0.0 | airflow.TriggerDagRun |
+| capability: `dynamic-dag-generation` | MAY † | ✓ | 3.4.0 | 1.0.0 |  |
+| capability: `human-in-the-loop` | MAY † | ✗ | – | – |  |
+| capability: `dag-test` | SHOULD † | ✗ | – | – |  |
+| capability: `asset-definition` | MAY † | ✗ | – | – |  |
+| capability: `asset-scheduling` | MAY † | ✗ | – | – |  |
+| capability: `mapped-tasks` | MAY † | ✗ | – | – |  |
+| capability: `asset-inlets-outlets` | MAY † | ✗ | – | – |  |
+| capability: `task-callbacks` | MAY † | ✗ | – | – | no SDK-defined task callbacks |
+| **Python Dag with stub TaskHandler** |  |  |  |  |  |
+| capability: `mixed-lang-stub-target` | MUST | ✓ | 3.4.0 | 1.0.0 | @task.stub |
+| capability: `taskflow-binding` | MUST | ✓ | 3.4.0 | 1.0.0 | mapped stubs excluded |
+| capability: `mapped-tasks` | MAY | ✗ | – | – | Airflow does not bind arguments to mapped stubs yet |
+| capability: `asset-inlets-outlets` | MAY | ✗ | – | – | runtime does not report task outlets yet |
+| capability: `task-callbacks` | MAY | ✗ | – | – | a Python-declared task callback does not run for a stub task |
 
-This is more of an "it would be nice to have" than any plan or commitment, and a place to record ideas.
+*Marks: ✓ supported · ✗ not supported · n/a not applicable. A tier marked † applies only when `dag-definition-authoring` is supported.*
 
-- Support multiple versions by compiling tasks/bundles into plugins and make use of [go-plugin](https://github.com/hashicorp/go-plugin) (This is how Terraform providers work)
+<!-- END AUTO-GENERATED LANG-SDK COMPAT MATRIX -->
 
-  This would enable use to have executor code and task code in separate processes, and to be able to have a single worker execute different bundles/versions of tasks (i.e. we'd have a go executor process that launches versioned plugin bundles to actually execute the task)
+## Links
+
+- [Go SDK guide][guide]
+- [API reference](https://pkg.go.dev/github.com/apache/airflow/go-sdk) on pkg.go.dev
+- [Source](https://github.com/apache/airflow/tree/main/go-sdk): the `go-sdk/` directory of the Apache Airflow monorepo
+- [Issues](https://github.com/apache/airflow/issues): bug reports and feature requests
+- [Developing this module](./DEVELOPMENT.md): building, testing, code generation and design decisions

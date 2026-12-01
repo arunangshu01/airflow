@@ -42,7 +42,7 @@ in the Airflow UI. This is useful for integrating external applications or custo
 In this object reference, the list of dictionaries with the view name, href (templatable), destination and
 optional parameters like the icon and url_route are passed on.
 
-Using react_apps  in Airflow plugin, allows to register custom React applications that can be rendered
+Using react_apps in Airflow plugin, allows to register custom React applications that can be rendered
 in the Airflow UI. This is useful for integrating custom React components or applications into the Airflow UI.
 In this object reference, the list of dictionaries with the app name, bundle_url (where to load the js assets, templatable), destination and
 optional parameters like the icon and url_route are passed on.
@@ -52,14 +52,21 @@ Information and code samples to register ``fastapi_apps``, ``fastapi_root_middle
 available in :doc:`plugin </administration-and-deployment/plugins>`.
 
 Developing React Applications with the Bootstrap Tool
-=====================================================
+-----------------------------------------------------
+
+.. warning::
+  React applications are new in Airflow 3.1 and should be considered experimental. The feature may be
+  subject to changes in future versions without warning based on user feedback and errors reported.
+  Dependency and state interactions between the UI and plugins may need to be refactored, which will also change the bootstrapped example project provided.
+
+|experimental|
 
 Airflow provides a React plugin bootstrap tool to help developers quickly create, develop, and integrate external React applications into the core UI. This is the most flexible
 and recommended way to customize the Airflow UI.
 This tool generates a complete React project structure that builds as a library compatible with dynamic imports and shares React instances with the host Airflow application.
 
 Creating a New React Plugin Project
------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The bootstrap tool is located in ``dev/react-plugin-tools/`` and provides a simple CLI to generate new React plugin projects:
 
@@ -76,8 +83,13 @@ The bootstrap tool is located in ``dev/react-plugin-tools/`` and provides a simp
 
 This generates a complete React project with Vite, TypeScript, Chakra UI integration, and proper configuration for building as a library that integrates with Airflow's UI.
 
+.. warning:: It is highly recommended to use the bootstrap tool to create a new React Plugin project. There are specific bundling configurations required
+   to ensure compatibility with Airflow's Core UI and manually setting up a project may lead to integration issues. If you already have an existing React project that
+   you want to integrate, you can take a look at the bootstrap tool code and the generated build configuration files for reference.
+   React and React-DOM are shared dependencies with the host application and need to have compatible versions.
+
 React Development Workflow
----------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Once your project is generated, refer to the ``README.md`` file in your project directory for complete development instructions, including:
 
@@ -90,7 +102,7 @@ Once your project is generated, refer to the ``README.md`` file in your project 
 The generated project is pre-configured with all necessary tools and follows Airflow's UI development patterns.
 
 Integrating with Airflow
--------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~
 
 To integrate your React application with Airflow, you need to:
 
@@ -98,7 +110,7 @@ To integrate your React application with Airflow, you need to:
 2. **Register the React app** using ``react_apps`` plugin configuration
 
 Example Plugin Implementation
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Create an Airflow plugin that serves your React application:
 
@@ -106,7 +118,7 @@ Create an Airflow plugin that serves your React application:
 
     from pathlib import Path
     from fastapi import FastAPI
-    from starlette.staticfiles import StaticFiles
+    from fastapi.staticfiles import StaticFiles
     import mimetypes
 
     from airflow.plugins_manager import AirflowPlugin
@@ -149,13 +161,13 @@ Create an Airflow plugin that serves your React application:
         ]
 
 Plugin Configuration Options
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 React apps support several configuration options, you can take a look at :doc:`plugin </administration-and-deployment/plugins>` for more details.
 
 
 Integration Best Practices
----------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The generated template follows these best practices for Airflow integration:
 
@@ -165,10 +177,10 @@ The generated template follows these best practices for Airflow integration:
 4. **MIME Types**: Proper JavaScript MIME type handling for ``.cjs`` files because FastAPI serves them as plain text by default
 
 Deployment Strategies
----------------------
+~~~~~~~~~~~~~~~~~~~~~
 
 External Hosting
-~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^
 
 You can also host assets on external infrastructure:
 
@@ -184,7 +196,7 @@ You can also host assets on external infrastructure:
     ]
 
 Troubleshooting Integration Issues
------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Common integration issues and solutions:
 
@@ -198,7 +210,7 @@ Common integration issues and solutions:
     Refer to the ``README.md`` file generated with your project for detailed troubleshooting of React-specific development issues.
 
 Support for Airflow 2 plugins
-=============================
+-----------------------------
 
 Airflow 2 plugins are still supported with some limitations. More information on such
 plugins can be found in the Airflow 2 documentation.

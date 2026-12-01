@@ -19,9 +19,9 @@
 Timetables
 ==========
 
-For a DAG with a time-based schedule (as opposed to event-driven), the DAG's internal "timetable"
+For a Dag with a time-based schedule (as opposed to event-driven), the Dag's internal "timetable"
 drives scheduling.  The timetable also determines the data interval and the logical date of
-each run created for the DAG.
+each run created for the Dag.
 
 Dags scheduled with a cron expression or ``timedelta`` object are
 internally converted to always use a timetable.
@@ -29,7 +29,7 @@ internally converted to always use a timetable.
 If a cron expression or ``timedelta`` is sufficient for your use case, you don't need
 to worry about writing a custom timetable because Airflow has default timetables that handle those cases.
 But for more complicated scheduling requirements,
-you can create your own timetable class and pass that to the DAG's ``schedule`` argument.
+you can create your own timetable class and pass that to the Dag's ``schedule`` argument.
 
 Some examples of when custom timetable implementations are useful:
 
@@ -43,13 +43,14 @@ Some examples of when custom timetable implementations are useful:
   have a run each day, but make each run cover the period of the previous seven
   days. It is possible to hack this with a cron expression, but a custom data
   interval provides a more natural representation.
-* Data intervals with "holes" between intervals instead of a continuous interval, as both the cron
-  expression and ``timedelta`` schedules represent continuous intervals. See :ref:`data-interval`.
+* Data intervals with "holes" between intervals instead of a contiguous window. Built-in
+  data-interval cron and ``timedelta`` timetables always produce contiguous intervals; the
+  default trigger timetables use a zero-width interval at each tick. See :ref:`data-interval`.
 
 .. _`Traditional Chinese Calendar`: https://en.wikipedia.org/wiki/Chinese_calendar
 
-Airflow allows you to write custom timetables in plugins and used by
-dags. You can find an example demonstrating a custom timetable in the
+Airflow allows you to write custom timetables in plugins and use them in
+Dags. You can find an example demonstrating a custom timetable in the
 :doc:`/howto/timetable` how-to guide.
 
 .. note::
@@ -70,7 +71,7 @@ DeltaTriggerTimetable
 ^^^^^^^^^^^^^^^^^^^^^
 
 A timetable that accepts a :class:`datetime.timedelta` or ``dateutil.relativedelta.relativedelta``, and runs
-the DAG once a delta passes.
+the Dag once a delta passes.
 
 .. seealso:: `Differences between "trigger" and "data interval" timetables`_
 
@@ -87,7 +88,7 @@ the DAG once a delta passes.
 
 You can also provide a static data interval to the timetable. The optional ``interval`` argument also
 should be a :class:`datetime.timedelta` or ``dateutil.relativedelta.relativedelta``. When using these
-arguments, a triggered DAG run's data interval spans the specified duration, and *ends* with the trigger time.
+arguments, a triggered Dag run's data interval spans the specified duration, and *ends* with the trigger time.
 
 .. code-block:: python
 
@@ -116,7 +117,7 @@ arguments, a triggered DAG run's data interval spans the specified duration, and
 CronTriggerTimetable
 ^^^^^^^^^^^^^^^^^^^^
 
-A timetable that accepts a cron expression, and triggers DAG runs according to it.
+A timetable that accepts a cron expression, and triggers Dag runs according to it.
 
 .. seealso:: `Differences between "trigger" and "data interval" timetables`_
 
@@ -130,7 +131,7 @@ A timetable that accepts a cron expression, and triggers DAG runs according to i
         pass
 
 You can also provide a static data interval to the timetable. The optional ``interval`` argument
-must be a :class:`datetime.timedelta` or ``dateutil.relativedelta.relativedelta``. When using these arguments, a triggered DAG run's data interval spans the specified duration, and *ends* with the trigger time.
+must be a :class:`datetime.timedelta` or ``dateutil.relativedelta.relativedelta``. When using these arguments, a triggered Dag run's data interval spans the specified duration, and *ends* with the trigger time.
 
 .. code-block:: python
 
@@ -157,7 +158,7 @@ must be a :class:`datetime.timedelta` or ``dateutil.relativedelta.relativedelta`
 MultipleCronTriggerTimetable
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-This is similar to CronTriggerTimetable_ except it takes multiple cron expressions. A DAG run is scheduled whenever any of the expressions matches the time. It is particularly useful when the desired schedule cannot be expressed by one single cron expression.
+This is similar to CronTriggerTimetable_ except it takes multiple cron expressions. A Dag run is scheduled whenever any of the expressions matches the time. It is particularly useful when the desired schedule cannot be expressed by one single cron expression.
 
 .. code-block:: python
 
@@ -197,7 +198,7 @@ DeltaDataIntervalTimetable
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 A timetable that schedules data intervals with a time delta. You can select it by providing a
-:class:`datetime.timedelta` or ``dateutil.relativedelta.relativedelta`` to the ``schedule`` parameter of a DAG.
+:class:`DeltaDataIntervalTimetable` to the ``schedule`` parameter of a Dag.
 
 This timetable focuses on the data interval value and does not necessarily align execution dates with
 arbitrary bounds, such as the start of day or of hour.
@@ -206,7 +207,12 @@ arbitrary bounds, such as the start of day or of hour.
 
 .. code-block:: python
 
-    @dag(schedule=datetime.timedelta(minutes=30))
+    from datetime import timedelta
+
+    from airflow.sdk import dag, DeltaDataIntervalTimetable
+
+
+    @dag(schedule=DeltaDataIntervalTimetable(timedelta(minutes=30)))
     def example_dag():
         pass
 
@@ -216,28 +222,29 @@ CronDataIntervalTimetable
 ^^^^^^^^^^^^^^^^^^^^^^^^^
 
 A timetable that accepts a cron expression, creates data intervals according to the interval between each cron
-trigger points, and triggers a DAG run at the end of each data interval.
+trigger points, and triggers a Dag run at the end of each data interval. You can select it by providing a
+:class:`CronDataIntervalTimetable` to the ``schedule`` parameter of a Dag.
 
 .. seealso:: `Differences between "trigger" and "data interval" timetables`_
 .. seealso:: `Differences between the cron and delta data interval timetables`_
 
-Select this timetable by providing a valid cron expression as a string to the ``schedule``
-parameter of a DAG, as described in the :doc:`../core-concepts/dags` documentation.
-
 .. code-block:: python
 
-    @dag(schedule="0 1 * * 3")  # At 01:00 on Wednesday.
+    from airflow.sdk import dag, CronDataIntervalTimetable
+
+
+    @dag(schedule=CronDataIntervalTimetable("0 1 * * 3"))  # At 01:00 on Wednesday.
     def example_dag():
         pass
 
 EventsTimetable
 ^^^^^^^^^^^^^^^
 
-Pass a list of ``datetime``\s for the DAG to run after. This can be useful for timing based on sporting
+Pass a list of ``datetime``\s for the Dag to run after. This can be useful for timing based on sporting
 events, planned communication campaigns, and other schedules that are arbitrary and irregular, but predictable.
 
-The list of events must be finite and of reasonable size as it must be loaded every time the DAG is parsed. Optionally, use
-the ``restrict_to_events`` flag to force manual runs of the DAG that use the time of the most recent, or very
+The list of events must be finite and of reasonable size as it must be loaded every time the Dag is parsed. Optionally, use
+the ``restrict_to_events`` flag to force manual runs of the Dag that use the time of the most recent, or very
 first, event for the data interval. Otherwise, manual runs begin with a ``data_interval_start`` and
 ``data_interval_end`` equal to the time at which the manual run started. You can also name the set of events using the
 ``description`` parameter, which will be displayed in the Airflow UI.
@@ -264,32 +271,50 @@ first, event for the data interval. Otherwise, manual runs begin with a ``data_i
 
 .. _asset-timetable-section:
 
-Asset event based scheduling with time based scheduling
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssetOrTimeSchedule
+^^^^^^^^^^^^^^^^^^^
+
 Combining conditional asset expressions with time-based schedules enhances scheduling flexibility.
 
-The ``AssetOrTimeSchedule`` is a specialized timetable that allows for the scheduling of dags based on both time-based schedules and asset events. It also facilitates the creation of both scheduled runs, as per traditional timetables, and asset-triggered runs, which operate independently.
+Asset-aware timetables let you combine a time-based schedule with an asset expression:
 
-This feature is particularly useful in scenarios where a DAG needs to run on asset updates and also at periodic intervals. It ensures that the workflow remains responsive to data changes and consistently runs regular checks or updates.
+* ``AssetOrTimeSchedule`` schedules Dag runs both on the timetable and whenever the assets update. It creates traditional scheduled runs and asset-triggered runs independently.
+* ``AssetAndTimeSchedule`` keeps the Dag on a time-based timetable but only creates a scheduled run after all referenced assets are ready. When the run is created, the asset events are consumed so the next scheduled run waits for the next set of updates. No asset-triggered runs are created.
 
-Here's an example of a DAG using ``AssetOrTimeSchedule``:
+This feature is particularly useful in scenarios where a Dag needs to run on asset updates and also at periodic intervals. It ensures that the workflow remains responsive to data changes and consistently runs regular checks or updates.
+
+Here's an example of a Dag using ``AssetOrTimeSchedule``:
 
 .. code-block:: python
 
-    from airflow.timetables.assets import AssetOrTimeSchedule
-    from airflow.timetables.trigger import CronTriggerTimetable
+    from airflow.sdk import AssetOrTimeSchedule, CronTriggerTimetable
 
 
     @dag(
         schedule=AssetOrTimeSchedule(
             timetable=CronTriggerTimetable("0 1 * * 3", timezone="UTC"), assets=(dag1_asset & dag2_asset)
-        )
-        # Additional arguments here, replace this comment with actual arguments
+        ),
+        ...,
     )
     def example_dag():
-        # DAG tasks go here
         pass
 
+Here's an example of a Dag using ``AssetAndTimeSchedule`` to require both the time-based schedule and fresh assets before a run is created:
+
+.. code-block:: python
+
+    from airflow.sdk import AssetAndTimeSchedule, CronTriggerTimetable
+
+
+    @dag(
+        schedule=AssetAndTimeSchedule(
+            timetable=CronTriggerTimetable("0 1 * * 3", timezone="UTC"),
+            assets=(dag1_asset & dag2_asset),
+        ),
+    )
+    def example_gated_dag():
+        # Dag tasks go here
+        pass
 
 
 Timetables comparisons
@@ -305,57 +330,143 @@ Airflow has two sets of timetables for cron and delta schedules:
 * CronTriggerTimetable_ and CronDataIntervalTimetable_ both accept a cron expression.
 * DeltaTriggerTimetable_ and DeltaDataIntervalTimetable_ both accept a timedelta or relativedelta.
 
-- A trigger timetable (CronTriggerTimetable_ or DeltaTriggerTimetable_) does not address the concept of *data interval*, while a "data interval" one (CronDataIntervalTimetable_ or DeltaDataIntervalTimetable_) does.
-- The timestamp in the ``run_id``, the ``logical_date`` of the two timetable kinds are defined differently based on how they handle the data interval, as described in :ref:`timetables_run_id_logical_date`.
+In Airflow 3, a bare cron string such as ``@daily`` in ``schedule=`` resolves to
+CronTriggerTimetable_ by default (``[scheduler] create_cron_data_intervals`` is
+``False``). A bare ``timedelta`` resolves to DeltaTriggerTimetable_ by default
+(``[scheduler] create_delta_data_intervals`` is also ``False``). Pass an explicit
+data-interval timetable class, or set ``create_cron_data_intervals`` to ``True``,
+to get contiguous windows instead.
 
-Whether taking care of *Data Interval*
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+.. note::
 
-A trigger timetable *does not* include *data interval*. This means that the value of ``data_interval_start``
-and ``data_interval_end`` are the same; the time when a DAG run is triggered.
+    ``[scheduler] create_delta_data_intervals`` is intended to control timedelta
+    schedules independently, but is not currently consulted. Those schedules
+    follow ``create_cron_data_intervals`` as well, so setting only
+    ``create_delta_data_intervals=True`` still yields DeltaTriggerTimetable_.
 
-For a data interval timetable, the value of ``data_interval_start`` and ``data_interval_end`` are different.
-``data_interval_end`` is the time when a DAG run is triggered, while ``data_interval_start`` is the start of the interval.
+- A trigger timetable (CronTriggerTimetable_ or DeltaTriggerTimetable_) represents
+  each run as a point in time: by default ``data_interval_start`` and
+  ``data_interval_end`` are the same (the trigger time). You can optionally pass a
+  non-zero ``interval=`` so the data interval ends at the trigger time and spans
+  that duration. A data-interval timetable (CronDataIntervalTimetable_ or
+  DeltaDataIntervalTimetable_) always uses a contiguous non-zero window between
+  consecutive schedule boundaries.
+- ``logical_date`` and the timestamp used in ``run_id`` differ between the two
+  kinds based on how they handle the data interval, as described in
+  :ref:`timetables_run_id_logical_date`.
+
+*Data Interval* Shape
+~~~~~~~~~~~~~~~~~~~~~
+
+A trigger timetable uses a *point* (zero-width) data interval by default. This
+means that the values of ``data_interval_start`` and ``data_interval_end`` are
+the same, the time when a Dag run is triggered. Passing a non-zero
+``interval=`` makes the interval end at the trigger time and begin ``interval``
+earlier.
+
+For a data interval timetable, the values of ``data_interval_start`` and
+``data_interval_end`` are different. ``data_interval_end`` is the time when a
+Dag run is triggered (``run_after``), while ``data_interval_start`` is the start
+of the contiguous window. ``logical_date`` is ``data_interval_start`` for both
+kinds.
 
 *Catchup* behavior
-^^^^^^^^^^^^^^^^^^
+~~~~~~~~~~~~~~~~~~
 
-By default, ``catchup`` is set to ``False``. This prevents running unnecessary dags in the following scenarios:
+By default, ``catchup`` is ``False`` (Airflow config
+``[scheduler] catchup_by_default``). Missed scheduled run times between
+``start_date`` and "now" are not backfilled when a Dag is activated or
+re-enabled. The timetable instead selects the most recently applicable
+scheduled run time:
 
-- If you create a new DAG with a start date in the past, and don't want to run dags for the past. If ``catchup`` is ``True``, Airflow runs all dags that would have run in that time interval.
-- If you pause an existing DAG, and then restart it at a later date, ``catchup`` being ``False`` means that Airflow does not run the dags that would have run during the paused period.
+- For CronTriggerTimetable_, the latest cron tick that is not after "now" and
+  not before ``start_date``. For DeltaTriggerTimetable_, pickup time itself —
+  a delta has no wall-clock tick to snap to.
+- For a data-interval timetable, the most recently completed interval whose end
+  is not after "now".
 
-In these scenarios, the ``logical_date`` in the ``run_id`` are based on how how the timetable handles the data
-interval.
+If you set ``catchup=True``, the scheduler creates Dag runs from the latest
+automated run (or ``start_date`` if none) forward to "now", one scheduled run
+time (or completed interval) at a time in chronological order. Those runs may
+execute concurrently up to the Dag's ``max_active_runs`` (defaulted from
+:ref:`config:core__max_active_runs_per_dag`).
 
-You can change the default ``catchup`` behavior using the Airflow config ``[scheduler] catchup_by_default``.
+Catchup also applies when you pause a Dag for a period and then re-enable it.
 
-See :ref:`dag-catchup` for more information about how DAG runs are triggered when using ``catchup``.
+See :ref:`dag-catchup` for a worked example with ``@daily``.
 
 .. _timetables_run_id_logical_date:
 
-The time when a DAG run is triggered
+The time when a Dag run is triggered
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Both trigger and data interval timetables trigger DAG runs at the same time. However, the timestamp for the
-``run_id`` is different for each. This is because ``run_id`` is based on ``logical_date``.
+Both trigger and data interval timetables can create the first Dag run
+immediately when ``catchup=False`` and ``start_date`` is in the past. What
+differs is *which* run is selected and how ``logical_date`` / ``run_id`` are
+derived. Without a ``start_date`` (optional when ``catchup=False``), a trigger
+timetable with the default ``run_immediately=False`` waits for the next future
+tick instead — midnight on February 1st in the example below.
 
-For example, suppose there is a cron expression ``@daily`` or ``0 0 * * *``, which is scheduled to run at 12AM every day. If you enable dags using the two timetables at 3PM on January
-31st,
+``logical_date`` is always ``data_interval_start``. The timestamp embedded in
+``run_id`` comes from ``run_after`` (when the run is eligible to start). For a
+zero-width trigger timetable those coincide; for a data-interval timetable
+``run_after`` is ``data_interval_end``, so the ``run_id`` timestamp is one
+period after ``logical_date``.
 
-- `CronTriggerTimetable`_ creates a new DAG run at 12AM on February 1st. The ``run_id`` timestamp is midnight, on February 1st.
-- `CronDataIntervalTimetable`_ immediately creates a new DAG run, because a DAG run for the daily time interval beginning at 12AM on January 31st did not occur yet. The ``run_id`` timestamp is midnight, on January 31st, since that is the beginning of the data interval.
+For example, suppose there is a cron expression ``@daily`` or ``0 0 * * *``, a
+past ``start_date``, and ``catchup=False``. If you enable the Dag at 3PM on
+January 31st,
 
-The following is another example showing the difference in the case of skipping DAG runs:
+- `CronTriggerTimetable`_ immediately creates a Dag run for the most recent
+  tick — midnight on January 31st. ``logical_date``, ``data_interval_start``,
+  ``data_interval_end``, and the ``run_id`` timestamp are all that midnight.
+- `CronDataIntervalTimetable`_ immediately creates a Dag run for the most
+  recently completed interval (midnight January 30 through midnight
+  January 31st). ``logical_date`` / ``data_interval_start`` are January 30;
+  ``run_after`` and the ``run_id`` timestamp are midnight on January 31st.
 
-Suppose there are two running dags with a cron expression ``@daily`` or ``0 0 * * *`` that use the two different timetables. If you pause the dags at 3PM on January 31st and re-enable them at 3PM on February 2nd,
+The following is another example showing the difference when skipping Dag runs:
 
-- `CronTriggerTimetable`_ skips the DAG runs that were supposed to trigger on February 1st and 2nd. The next DAG run will be triggered at 12AM on February 3rd.
-- `CronDataIntervalTimetable`_ skips the DAG runs that were supposed to trigger on February 1st only. A DAG run for February 2nd is immediately triggered after you re-enable the DAG.
+Suppose there are two running Dags with a cron expression ``@daily`` or
+``0 0 * * *`` that use the two different timetables. If you pause the Dags at
+3PM on January 31st and re-enable them at 3PM on February 2nd (still with
+``catchup=False``),
 
-In these examples, you see how a trigger timetable creates DAG runs more intuitively and similar to what
-people expect a workflow to behave, while a data interval timetable is designed heavily around the data
-interval it processes, and does not reflect a workflow's own properties.
+- `CronTriggerTimetable`_ skips the missed tick on February 1st. It
+  immediately creates a Dag run for midnight on February 2nd (the most recent
+  applicable tick). The next future tick is midnight on February 3rd.
+- `CronDataIntervalTimetable`_ skips the completed interval that would have
+  ended at midnight on February 1st (January 31st through February 1st). It
+  immediately creates a Dag run for the most recently completed interval
+  (February 1st through February 2nd). The still-open interval ending at the
+  next midnight is not created yet.
+
+In these examples, a trigger timetable creates Dag runs at schedule ticks
+people typically expect for a workflow clock, while a data-interval timetable
+is designed around the contiguous data window each run processes.
+
+Switching between trigger and data interval timetables on an existing Dag
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The two kinds of timetable can disagree on ``logical_date`` for the same
+schedule tick: a zero-width trigger run uses the trigger time, while a
+data-interval run uses ``data_interval_start``. Switching a Dag from a
+trigger timetable to a data-interval timetable when it already has existing
+dagruns will skip one scheduled run, because the next run is advanced one
+period to avoid colliding with the previous run's ``logical_date``. The
+reverse direction (data interval -> trigger) does not skip a run.
+
+This transition can happen without editing a Dag, in two ways:
+
+- Flipping ``[scheduler] create_cron_data_intervals`` changes how every Dag
+  with a bare cron string in ``schedule=`` resolves its timetable.
+- Crossing a version boundary where the default differs. Airflow 3 defaults
+  to ``False``; Airflow 2.x defaults to ``True``.
+
+To keep ``logical_date`` semantics stable across either change, decide which
+timetable you want and pin it before the change: set the flag explicitly to
+the same value on both sides, or convert affected Dags to use an explicit
+timetable instance in ``schedule=`` so the flag no longer applies.
 
 
 .. _Differences between the cron and delta data interval timetables:
@@ -364,7 +475,7 @@ Differences between the cron and delta data interval timetables
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Choosing between `DeltaDataIntervalTimetable`_ and `CronDataIntervalTimetable`_ depends on your use case.
-If you enable a DAG at 01:05 on February 1st, the following table summarizes the DAG runs created and the
+If you enable a Dag at 01:05 on February 1st, the following table summarizes the Dag runs created and the
 data interval that they cover, depending on 3 arguments: ``schedule``, ``start_date`` and ``catchup``.
 
 .. list-table::
@@ -381,7 +492,7 @@ data interval that they cover, depending on 3 arguments: ``schedule``, ``start_d
      - ``True``
      - * 00:00 - 00:30
        * 00:30 - 01:00
-     - Same behavior than using the timedelta object.
+     - Same behavior as using the timedelta object.
 
    * - ``*/30 * * * *``
      - ``year-02-01``
@@ -406,7 +517,7 @@ data interval that they cover, depending on 3 arguments: ``schedule``, ``start_d
      - ``True``
      - * 00:00 - 00:30
        * 00:30 - 01:00
-     - Same behavior than using the cron expression.
+     - Same behavior as using the cron expression.
 
    * - ``datetime.timedelta(minutes=30)``
      - ``year-02-01``

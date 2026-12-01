@@ -16,14 +16,14 @@
 # under the License.
 from __future__ import annotations
 
+import contextlib
 import importlib
 import logging
 import os
+from io import StringIO
 from unittest import mock
 
-import httpx
 import pytest
-from rich.console import Console
 
 from airflow.cli import cli_parser
 from airflow.cli.commands import info_command
@@ -32,13 +32,6 @@ from airflow.logging_config import configure_logging
 from airflow.version import version as airflow_version
 
 from tests_common.test_utils.config import conf_vars
-
-
-def capture_show_output(instance):
-    console = Console()
-    with console.capture() as capture:
-        instance.info(console)
-    return capture.get()
 
 
 class TestPiiAnonymizer:
@@ -50,7 +43,7 @@ class TestPiiAnonymizer:
         assert self.instance.process_path(home_path) == "${HOME}/airflow/config"
 
     @pytest.mark.parametrize(
-        "before, after",
+        ("before", "after"),
         [
             (
                 "postgresql+psycopg2://postgres:airflow@postgres/airflow",
@@ -68,10 +61,54 @@ class TestPiiAnonymizer:
                 "postgresql+psycopg2://postgres/airflow",
                 "postgresql+psycopg2://postgres/airflow",
             ),
+            (
+                f"sqlite:///{os.path.expanduser('~/airflow/airflow.db')}",
+                "sqlite:///${HOME}/airflow/airflow.db",
+            ),
+            (
+                "sqlite:///relative.db",
+                "sqlite:///relative.db",
+            ),
         ],
     )
     def test_should_remove_pii_from_url(self, before, after):
         assert after == self.instance.process_url(before)
+
+    @pytest.mark.parametrize(
+        ("username", "home", "before", "after"),
+        [
+            (
+                "lite",
+                "/home/lite",
+                "sqlite:////home/lite/airflow.db",
+                "sqlite:///${HOME}/airflow.db",
+            ),
+            (
+                "db",
+                "/home/db",
+                "duckdb:////home/db/wh.duckdb",
+                "duckdb:///${HOME}/wh.duck${USER}",
+            ),
+            (
+                "AVA",
+                "/home/AVA",
+                "NOT AVAILABLE",
+                "NOT AVAILABLE",
+            ),
+        ],
+    )
+    @mock.patch("airflow.cli.commands.info_command.os.path.expanduser", autospec=True)
+    @mock.patch("airflow.cli.commands.info_command.getuser", autospec=True)
+    def test_should_leave_scheme_out_of_path_masking(
+        self, mock_getuser, mock_expanduser, username, home, before, after
+    ):
+        # The scheme of a netloc-less URL must stay out of reach of the unanchored
+        # username substitution: a user named "lite" must not turn "sqlite:" into
+        # "sq${USER}:". Anything before the first colon is exempt from masking,
+        # which also keeps non-URL fallback values like "NOT AVAILABLE" intact.
+        mock_getuser.return_value = username
+        mock_expanduser.return_value = home
+        assert after == info_command.PiiAnonymizer().process_url(before)
 
 
 class TestAirflowInfo:
@@ -113,7 +150,7 @@ class TestAirflowInfo:
             "plugins_folder",
             "base_log_folder",
             "remote_base_log_folder",
-            "dags_folder",
+            "dag_bundle_names",
             "sql_alchemy_conn",
         }
         assert self.unique_items(instance._airflow_info) == expected
@@ -170,29 +207,13 @@ class TestAirflowInfo:
         assert airflow_version in output
         assert "postgresql+psycopg2://p...s:PASSWORD@postgres/airflow" in output
 
+    def test_file_io_flag_is_rejected(self):
+        # --file-io uploaded the report to file.io, which stopped accepting anonymous
+        # uploads; the flag is gone rather than failing on every invocation. Pin the
+        # message, not just the exit code: argparse exits 2 for a missing subcommand too.
+        with contextlib.redirect_stderr(StringIO()) as stderr:
+            with pytest.raises(SystemExit) as exc_info:
+                self.parser.parse_args(["info", "--file-io"])
 
-@pytest.fixture
-def setup_parser():
-    return cli_parser.get_parser()
-
-
-class TestInfoCommandMockHttpx:
-    @conf_vars(
-        {
-            ("database", "sql_alchemy_conn"): "postgresql+psycopg2://postgres:airflow@postgres/airflow",
-        }
-    )
-    def test_show_info_anonymize_fileio(self, setup_parser, cleanup_providers_manager, stdout_capture):
-        with mock.patch("airflow.cli.commands.info_command.httpx.post") as post:
-            post.return_value = httpx.Response(
-                status_code=200,
-                json={
-                    "success": True,
-                    "key": "f9U3zs3I",
-                    "link": "https://file.io/TEST",
-                    "expiry": "14 days",
-                },
-            )
-            with stdout_capture as stdout:
-                info_command.show_info(setup_parser.parse_args(["info", "--file-io", "--anonymize"]))
-            assert "https://file.io/TEST" in stdout.getvalue()
+        assert exc_info.value.code == 2
+        assert "unrecognized arguments: --file-io" in stderr.getvalue()

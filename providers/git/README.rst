@@ -23,9 +23,8 @@
 
 Package ``apache-airflow-providers-git``
 
-Release: ``0.0.6``
+Release: ``1.0.1``
 
-Release Date: ``|PypiReleaseDate|``
 
 `Distributed version control system (GIT) <https://git-scm.com/>`__
 
@@ -37,26 +36,36 @@ This is a provider package for ``git`` provider. All classes for this provider p
 are in ``airflow.providers.git`` python package.
 
 You can find package information and changelog for the provider
-in the `documentation <https://airflow.apache.org/docs/apache-airflow-providers-git/0.0.6/>`_.
+in the `documentation <https://airflow.apache.org/docs/apache-airflow-providers-git/1.0.1/>`_.
 
 Installation
 ------------
 
-You can install this package on top of an existing Airflow 2 installation (see ``Requirements`` below
+You can install this package on top of an existing Airflow installation (see ``Requirements`` below
 for the minimum Airflow version supported) via
 ``pip install apache-airflow-providers-git``
 
-The package supports the following python versions: 3.10,3.11,3.12,3.13
+The package supports the following python versions: 3.11,3.12,3.13,3.14
 
 Requirements
 ------------
 
-==================  ==================
-PIP package         Version required
-==================  ==================
-``apache-airflow``  ``>=3.0.0``
-``GitPython``       ``>=3.1.44``
-==================  ==================
+==========================================  ==================
+PIP package                                 Version required
+==========================================  ==================
+``apache-airflow``                          ``>=3.0.0``
+``apache-airflow-providers-common-compat``  ``>=1.15.0``
+``GitPython``                               ``>=3.1.44``
+==========================================  ==================
+
+Optional dependencies
+----------------------
+
+==========  ===================
+Extra       Dependencies
+==========  ===================
+``github``  ``PyGithub>=2.1.1``
+==========  ===================
 
 The changelog for the provider package can be found in the
-`changelog <https://airflow.apache.org/docs/apache-airflow-providers-git/0.0.6/changelog.html>`_.
+`changelog <https://airflow.apache.org/docs/apache-airflow-providers-git/1.0.1/changelog.html>`_.

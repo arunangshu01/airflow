@@ -21,23 +21,12 @@ from collections.abc import Callable, Sequence
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
-from airflow.configuration import conf
-from airflow.exceptions import AirflowException
+from airflow.providers.common.compat.sdk import AirflowException, BaseSensorOperator, conf
 from airflow.providers.http.hooks.http import HttpHook
 from airflow.providers.http.triggers.http import HttpSensorTrigger
-from airflow.providers.http.version_compat import AIRFLOW_V_3_0_PLUS, BaseSensorOperator
 
 if TYPE_CHECKING:
-    try:
-        from airflow.sdk.definitions.context import Context
-
-        if AIRFLOW_V_3_0_PLUS:
-            from airflow.sdk import PokeReturnValue
-        else:
-            from airflow.sensors.base import PokeReturnValue  # type: ignore[no-redef]
-    except ImportError:
-        # TODO: Remove once provider drops support for Airflow 2
-        from airflow.utils.context import Context
+    from airflow.sdk import Context, PokeReturnValue
 
 
 class HttpSensor(BaseSensorOperator):
@@ -72,7 +61,7 @@ class HttpSensor(BaseSensorOperator):
         :ref:`howto/operator:HttpSensor`
 
     :param http_conn_id: The :ref:`http connection<howto/connection:http>` to run the
-        sensor against
+        sensor against. (templated)
     :param method: The HTTP request method to use
     :param endpoint: The relative part of the full url
     :param request_params: The parameters to be added to the GET url
@@ -95,7 +84,7 @@ class HttpSensor(BaseSensorOperator):
         default is ``False``
     """
 
-    template_fields: Sequence[str] = ("endpoint", "request_params", "headers")
+    template_fields: Sequence[str] = ("endpoint", "request_params", "headers", "http_conn_id")
 
     def __init__(
         self,

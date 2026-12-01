@@ -43,7 +43,6 @@ Package ``{{ PACKAGE_PIP_NAME }}``
 
 Release: ``{{ RELEASE }}{{ VERSION_SUFFIX }}``
 
-Release Date: ``|PypiReleaseDate|``
 
 {{  PROVIDER_DESCRIPTION | safe }}
 
@@ -71,7 +70,7 @@ in the `documentation <https://airflow.apache.org/docs/{{ PACKAGE_PIP_NAME }}/{{
 Installation
 ------------
 
-You can install this package on top of an existing Airflow 2 installation (see ``Requirements`` below
+You can install this package on top of an existing Airflow installation (see ``Requirements`` below
 for the minimum Airflow version supported) via
 ``pip install {{PACKAGE_PIP_NAME}}``
 
@@ -87,8 +86,8 @@ Requirements
 {%- endif %}
 {%- if CROSS_PROVIDERS_DEPENDENCIES %}
 
-Cross provider package dependencies
------------------------------------
+Optional cross provider package dependencies
+--------------------------------------------
 
 Those are dependencies that might be needed in order to use all the features of the package.
 You need to install the specified providers in order to use them.
@@ -101,6 +100,14 @@ You can install such cross-provider dependencies when installing from PyPI. For 
 
 
 {{ CROSS_PROVIDERS_DEPENDENCIES_TABLE_RST | safe }}
+
+{%- endif %}
+{%- if OPTIONAL_DEPENDENCIES %}
+
+Optional dependencies
+----------------------
+
+{{ OPTIONAL_DEPENDENCIES_TABLE_RST | safe }}
 
 {%- endif %}
 

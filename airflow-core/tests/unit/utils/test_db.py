@@ -17,43 +17,49 @@
 # under the License.
 from __future__ import annotations
 
-import inspect
 import logging
 import os
 import re
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from io import StringIO
 
 import pytest
 from alembic.autogenerate import compare_metadata
+from alembic.command import check
 from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.runtime.environment import EnvironmentContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import Column, Integer, MetaData, Table, select
+from sqlalchemy import Column, Integer, MetaData, String, Table, delete, select, text
+from sqlalchemy.orm import declarative_base
 
 from airflow import settings
-from airflow.exceptions import AirflowException
 from airflow.models import Base as airflow_base
+from airflow.models.team import Team
 from airflow.utils.db import (
-    _REVISION_HEADS_MAP,
     AutocommitEngineForMySQL,
+    DBLocks,
     LazySelectSequence,
     _get_alembic_config,
     _get_current_revision,
+    _normalize_mysql_server_default,
     check_migrations,
+    check_team_names_can_be_lower_cased,
     compare_server_default,
     compare_type,
-    create_default_connections,
+    create_global_lock,
     downgrade,
+    get_default_connections,
     initdb,
+    reflect_tables,
     resetdb,
+    synchronize_log_template,
     upgradedb,
 )
 from airflow.utils.db_manager import RunDBManager
+from airflow.utils.session import create_session
 
 from tests_common.test_utils.config import conf_vars
-from unit.cli.commands.test_kerberos_command import PY313
 
 pytestmark = pytest.mark.db_test
 
@@ -81,18 +87,51 @@ def ensure_clean_engine_state():
 @pytest.fixture
 def initialized_db():
     """Ensure database is properly initialized with alembic_version table."""
-    # Check if DB is already initialized
-    if not _get_current_revision(settings.Session()):
-        # Initialize it properly
-        initdb(session=settings.Session())
-
+    session = settings.Session()
+    if not _get_current_revision(session):
+        initdb(session=session)
     yield
-
-    # Cleanup if needed
     settings.Session.remove()
 
 
 class TestDb:
+    def test_initdb_use_migration_files_uses_alembic_for_empty_db(self, mocker):
+        session = mocker.MagicMock()
+        mock_config = object()
+        manager = mocker.MagicMock()
+
+        mocker.patch("airflow.utils.db.timeout_with_traceback", return_value=nullcontext())
+        mocker.patch("airflow.utils.db.RunDBManager", return_value=manager)
+        mocker.patch("airflow.utils.db.import_all_models")
+        mocker.patch("airflow.utils.db._get_current_revision", return_value=None)
+        mocker.patch("airflow.utils.db._get_alembic_config", return_value=mock_config)
+        mock_upgradedb = mocker.patch("airflow.utils.db.upgradedb")
+        mock_create_from_orm = mocker.patch("airflow.utils.db._create_db_from_orm")
+        mocker.patch("airflow.utils.db.add_default_pool_if_not_exists")
+        mocker.patch("airflow.utils.db.synchronize_log_template")
+
+        initdb(session=session, use_migration_files=True)
+
+        mock_upgradedb.assert_called_once_with(session=session, use_migration_files=True)
+        mock_create_from_orm.assert_not_called()
+        manager.initdb.assert_called_once_with(session, use_migration_files=True)
+
+    def test_upgradedb_uses_migrations_for_empty_db_when_flag_enabled(self, mocker):
+        session = mocker.MagicMock()
+        mock_config = object()
+
+        mocker.patch("airflow.utils.db.import_all_models")
+        mocker.patch("airflow.utils.db._check_migration_errors", return_value=())
+        mocker.patch("airflow.utils.db._get_alembic_config", return_value=mock_config)
+        mocker.patch("airflow.utils.db._get_current_revision", return_value=None)
+        mock_run_upgradedb = mocker.patch("airflow.utils.db._run_upgradedb")
+        mock_initdb = mocker.patch("airflow.utils.db.initdb")
+
+        upgradedb(session=session, use_migration_files=True)
+
+        mock_run_upgradedb.assert_called_once_with(mock_config, None, session, use_migration_files=True)
+        mock_initdb.assert_not_called()
+
     def test_database_schema_and_sqlalchemy_model_are_in_sync(self, initialized_db):
         import airflow.models
 
@@ -104,22 +143,12 @@ class TestDb:
         # Airflow DB
         for table_name, table in airflow_base.metadata.tables.items():
             all_meta_data._add_table(table_name, table.schema, table)
-        # External DB Managers
+        # External DB Managers — include all auto-discovered managers so the
+        # metadata matches what initialized_db migrated via initdb().
         external_db_managers = RunDBManager()
         for dbmanager in external_db_managers._managers:
             for table_name, table in dbmanager.metadata.tables.items():
                 all_meta_data._add_table(table_name, table.schema, table)
-        skip_fab = PY313
-        if not skip_fab:
-            # FAB DB Manager
-            from airflow.providers.fab.auth_manager.models.db import FABDBManager
-
-            # test FAB models
-            for table_name, table in FABDBManager.metadata.tables.items():
-                all_meta_data._add_table(table_name, table.schema, table)
-        else:
-            print("Ignoring FAB models in Python 3.13+ as FAB is not compatible with 3.13+ yet.")
-        # create diff between database schema and SQLAlchemy model
         mctx = MigrationContext.configure(
             settings.engine.connect(),
             opts={"compare_type": compare_type, "compare_server_default": compare_server_default},
@@ -129,38 +158,39 @@ class TestDb:
         # known diffs to ignore
         ignores = [
             # ignore tables created by celery
-            lambda t: (t[0] == "remove_table" and t[1].name == "celery_taskmeta"),
-            lambda t: (t[0] == "remove_table" and t[1].name == "celery_tasksetmeta"),
+            lambda t: t[0] == "remove_table" and t[1].name == "celery_taskmeta",
+            lambda t: t[0] == "remove_table" and t[1].name == "celery_tasksetmeta",
             # ignore indices created by celery
-            lambda t: (t[0] == "remove_index" and t[1].name == "task_id"),
-            lambda t: (t[0] == "remove_index" and t[1].name == "taskset_id"),
+            lambda t: t[0] == "remove_index" and t[1].name == "task_id",
+            lambda t: t[0] == "remove_index" and t[1].name == "taskset_id",
             # from test_security unit test
-            lambda t: (t[0] == "remove_table" and t[1].name == "some_model"),
+            lambda t: t[0] == "remove_table" and t[1].name == "some_model",
             # Ignore flask-session table/index
-            lambda t: (t[0] == "remove_table" and t[1].name == "session"),
-            lambda t: (t[0] == "remove_index" and t[1].name == "session_id"),
-            lambda t: (t[0] == "remove_index" and t[1].name == "session_session_id_uq"),
+            lambda t: t[0] == "remove_table" and t[1].name == "session",
+            lambda t: t[0] == "remove_index" and t[1].name == "session_id",
+            lambda t: t[0] == "remove_index" and t[1].name == "session_session_id_uq",
             # sqlite sequence is used for autoincrementing columns created with `sqlite_autoincrement` option
-            lambda t: (t[0] == "remove_table" and t[1].name == "sqlite_sequence"),
+            lambda t: t[0] == "remove_table" and t[1].name == "sqlite_sequence",
             # fab version table
-            lambda t: (t[0] == "remove_table" and t[1].name == "alembic_version_fab"),
+            lambda t: t[0] == "remove_table" and t[1].name == "alembic_version_fab",
+            # edge3 version table
+            lambda t: t[0] == "remove_table" and t[1].name == "alembic_version_edge3",
+            # edge3 data tables — may be present in DB from a previous initdb run
+            # when edge3 is installed, but absent from the model in lower-dep CI runs
+            lambda t: t[0] == "remove_table" and t[1].name == "edge_worker",
+            lambda t: t[0] == "remove_table" and t[1].name == "edge_job",
+            lambda t: t[0] == "remove_table" and t[1].name == "edge_logs",
+            lambda t: t[0] == "remove_index" and t[1].name == "rj_order",
             # Ignore _xcom_archive table
-            lambda t: (t[0] == "remove_table" and t[1].name == "_xcom_archive"),
+            lambda t: t[0] == "remove_table" and t[1].name == "_xcom_archive",
+            # These are conditionally added in ORM by the event listener
+            lambda t: t[0] == "add_index" and t[1].name == "idx_ab_register_user_username",
+            lambda t: t[0] == "add_index" and t[1].name == "idx_ab_user_username",
+            lambda t: t[0] == "remove_index" and t[1].name == "idx_ab_register_user_username",
+            lambda t: t[0] == "remove_index" and t[1].name == "idx_ab_user_username",
+            # Postgres-only GIN index created by raw SQL in migration, not in SQLAlchemy model
+            lambda t: t[0] == "remove_index" and t[1].name == "idx_asset_event_extra_gin",
         ]
-
-        if skip_fab:
-            # Check structure first
-            ignores.append(lambda t: len(t) > 1 and hasattr(t[1], "name") and t[1].name.startswith("ab_"))
-            ignores.append(
-                lambda t: (
-                    len(t) > 1
-                    and t[0] == "remove_index"
-                    and hasattr(t[1], "columns")
-                    and len(t[1].columns) > 0
-                    and hasattr(t[1].columns[0], "table")
-                    and t[1].columns[0].table.name.startswith("ab_")
-                )
-            )
 
         for ignore in ignores:
             diff = [d for d in diff if not ignore(d)]
@@ -199,11 +229,33 @@ class TestDb:
             # To resolve, use the command `alembic merge`
             script.get_current_head()
 
+    def test_has_pending_upgrade_ops(self, initialized_db):
+        config = _get_alembic_config()
+        check(config)
+
+    @pytest.mark.parametrize(
+        ("reflected", "rendered"),
+        [
+            pytest.param(
+                "unhex(_utf8mb4\\'00000000000000000000000000000000\\')",
+                "UNHEX('00000000000000000000000000000000')",
+                id="mysql8-charset-introducer-and-escaped-quotes",
+            ),
+            pytest.param(
+                "unhex('00000000000000000000000000000000')",
+                "UNHEX('00000000000000000000000000000000')",
+                id="plain-expression",
+            ),
+            pytest.param("(0)", "false", id="boolean"),
+        ],
+    )
+    def test_normalize_mysql_server_default_matches_rendered_default(self, reflected, rendered):
+        assert _normalize_mysql_server_default(reflected) == _normalize_mysql_server_default(rendered)
+
     def test_default_connections_sort(self):
-        pattern = re.compile("conn_id=[\"|'](.*?)[\"|']", re.DOTALL)
-        source = inspect.getsource(create_default_connections)
-        src = pattern.findall(source)
-        assert sorted(src) == src
+        conn_ids = [c.conn_id for c in get_default_connections()]
+        assert conn_ids
+        assert conn_ids == sorted(conn_ids)
 
     @pytest.mark.usefixtures("initialized_db")
     def test_check_migrations(self):
@@ -211,8 +263,38 @@ class TestDb:
         check_migrations(0)
         check_migrations(1)
 
+    @pytest.mark.usefixtures("initialized_db")
+    def test_check_team_names_can_be_lower_cased_passes_when_no_names_collide(self):
+        with create_session() as session:
+            session.add_all([Team(name="data-eng"), Team(name="Platform")])
+            session.commit()
+            try:
+                assert list(check_team_names_can_be_lower_cased(session=session)) == []
+            finally:
+                session.execute(delete(Team))
+                session.commit()
+
+    # MySQL's default collation is case insensitive, so the two rows this needs cannot coexist
+    # there -- which is also why the collision it guards against cannot arise on MySQL.
+    @pytest.mark.backend("postgres", "sqlite")
+    @pytest.mark.usefixtures("initialized_db")
+    def test_check_team_names_can_be_lower_cased_reports_a_collision(self):
+        """Two names folding onto one row would merge two teams, so migration has to stop."""
+        with create_session() as session:
+            session.add_all([Team(name="data-eng"), Team(name="Data-Eng")])
+            session.commit()
+            try:
+                errors = list(check_team_names_can_be_lower_cased(session=session))
+            finally:
+                session.execute(delete(Team))
+                session.commit()
+
+        assert len(errors) == 1
+        assert "'Data-Eng', 'data-eng'" in errors[0]
+        assert "would both become 'data-eng'" in errors[0]
+
     @pytest.mark.parametrize(
-        "auth, expected",
+        ("auth", "expected"),
         [
             (
                 {
@@ -235,11 +317,6 @@ class TestDb:
         ],
     )
     def test_upgradedb(self, auth, expected, mocker):
-        if PY313 and "airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager" in str(auth):
-            pytest.skip(
-                "Skipping test for FAB Auth Manager on Python 3.13+ as FAB is not compatible with 3.13+ yet."
-            )
-
         mock_upgrade = mocker.patch("alembic.command.upgrade")
 
         with conf_vars(auth):
@@ -268,7 +345,7 @@ class TestDb:
             )
 
     @pytest.mark.parametrize(
-        "from_revision, to_revision",
+        ("from_revision", "to_revision"),
         [("be2bfac3da23", "e959f08ac86c"), ("ccde3e26fe78", "2e42bb497a22")],
     )
     def test_offline_upgrade_wrong_order(self, from_revision, to_revision, mocker):
@@ -278,7 +355,7 @@ class TestDb:
             upgradedb(from_revision=from_revision, to_revision=to_revision, show_sql_only=True)
 
     @pytest.mark.parametrize(
-        "to_revision, from_revision",
+        ("to_revision", "from_revision"),
         [
             ("e959f08ac86c", "e959f08ac86c"),
         ],
@@ -380,17 +457,68 @@ class TestDb:
 
         assert bool(lss) is False
 
-    @conf_vars({("core", "unit_test_mode"): "False"})
-    def test_downgrade_raises_if_lower_than_v3_0_0_and_no_ab_user(self, mocker):
-        mock_inspect = mocker.patch("airflow.utils.db.inspect")
-        mock_inspect.return_value.has_table.return_value = False
-        msg = (
-            "Downgrade to revision less than 3.0.0 requires that `ab_user` table is present. "
-            "Please add FabDBManager to [core] external_db_managers and run fab migrations before "
-            "proceeding"
+
+class TestReflectTablesSchemaQualified:
+    def test_reflect_tables_uses_mapped_class_configured_schema(self, mocker):
+        metadata = MetaData()
+        table = Table(
+            "scoped_model", metadata, Column("id", Integer, primary_key=True), schema="custom_schema"
         )
-        with pytest.raises(AirflowException, match=re.escape(msg)):
-            downgrade(to_revision=_REVISION_HEADS_MAP["2.7.0"])
+
+        class _ScopedModel(declarative_base(metadata=metadata)):
+            __tablename__ = "scoped_model"
+            __table__ = table
+
+        mock_reflect = mocker.patch.object(MetaData, "reflect")
+        session = mocker.MagicMock()
+
+        reflect_tables([_ScopedModel], session)
+
+        mock_reflect.assert_called_once_with(
+            bind=session.bind,
+            schema="custom_schema",
+            only=["scoped_model"],
+            extend_existing=True,
+            resolve_fks=False,
+        )
+
+    def test_synchronize_log_template_finds_table_in_configured_schema(self, mocker):
+        from airflow.models.tasklog import LogTemplate
+
+        metadata = MetaData()
+        Table(
+            LogTemplate.__tablename__,
+            metadata,
+            Column("id", Integer, primary_key=True),
+            Column("filename", String(2000)),
+            Column("elasticsearch_id", String(2000)),
+            schema="custom_schema",
+        )
+        mocker.patch.object(LogTemplate.__table__, "schema", "custom_schema")
+        mocker.patch("airflow.utils.db.reflect_tables", return_value=metadata)
+        session = mocker.MagicMock()
+
+        synchronize_log_template(session=session)
+
+        session.execute.assert_called()
+
+
+@pytest.mark.backend("postgres")
+def test_postgres_migration_lock_does_not_block_create_index_concurrently():
+    """The held migration lock must not block CREATE INDEX CONCURRENTLY run by migrations."""
+    engine = settings.get_engine()
+    table = "test_migration_lock_cic"
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as ddl:
+        ddl.execute(text(f"DROP TABLE IF EXISTS {table}"))
+        ddl.execute(text(f"CREATE TABLE {table} (id INTEGER)"))
+        try:
+            with create_session() as session, create_global_lock(session=session, lock=DBLocks.MIGRATIONS):
+                # Fails with a statement timeout instead of hanging if the lock connection blocks it.
+                ddl.execute(text("SET statement_timeout = '10s'"))
+                ddl.execute(text(f"CREATE INDEX CONCURRENTLY idx_{table} ON {table} (id)"))
+        finally:
+            ddl.execute(text("RESET statement_timeout"))
+            ddl.execute(text(f"DROP TABLE IF EXISTS {table}"))
 
 
 class TestAutocommitEngineForMySQL:
@@ -399,7 +527,7 @@ class TestAutocommitEngineForMySQL:
     def test_non_mysql_database_is_noop(self, mocker):
         """Test that non-MySQL databases don't trigger any changes."""
         # Mock settings to use PostgreSQL
-        mocker.patch.object(settings, "SQL_ALCHEMY_CONN", "postgresql://user:pass@localhost/db")
+        mocker.patch.object(settings, "SQL_ALCHEMY_CONN", "postgresql+psycopg2://user:pass@localhost/db")
         mock_dispose = mocker.patch.object(settings, "dispose_orm")
         mock_configure = mocker.patch.object(settings, "configure_orm")
 
@@ -533,7 +661,7 @@ class TestAutocommitEngineForMySQL:
             assert settings.prepare_engine_args != original_prepare
 
             # Now check that ValueError is raised
-            with pytest.raises(ValueError):
+            with pytest.raises(ValueError, match="Test exception"):
                 raise ValueError("Test exception")
 
         # Verify cleanup still happened despite exception

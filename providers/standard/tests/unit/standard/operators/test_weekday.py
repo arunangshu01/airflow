@@ -21,25 +21,21 @@ import datetime
 
 import pytest
 import time_machine
+from sqlalchemy import delete
 
-from airflow.exceptions import AirflowException
 from airflow.models.dagrun import DagRun
 from airflow.models.taskinstance import TaskInstance as TI
+from airflow.providers.common.compat.sdk import AirflowException, timezone
+from airflow.providers.common.compat.standard.utils import XCOM_SKIPMIXIN_FOLLOWED, XCOM_SKIPMIXIN_KEY
 from airflow.providers.standard.operators.empty import EmptyOperator
 from airflow.providers.standard.operators.weekday import BranchDayOfWeekOperator
-from airflow.providers.standard.utils.skipmixin import XCOM_SKIPMIXIN_FOLLOWED, XCOM_SKIPMIXIN_KEY
 from airflow.providers.standard.utils.weekday import WeekDay
 from airflow.timetables.base import DataInterval
-from airflow.utils import timezone
 from airflow.utils.session import create_session
 from airflow.utils.state import State
 
+from tests_common.test_utils.db import clear_db_xcom
 from tests_common.test_utils.version_compat import AIRFLOW_V_3_0_1, AIRFLOW_V_3_0_PLUS
-
-if AIRFLOW_V_3_0_PLUS:
-    from airflow.models.xcom import XComModel as XCom
-else:
-    from airflow.models.xcom import XCom  # type: ignore[no-redef]
 
 pytestmark = pytest.mark.db_test
 
@@ -70,9 +66,9 @@ class TestBranchDayOfWeekOperator:
     @classmethod
     def setup_class(cls):
         with create_session() as session:
-            session.query(DagRun).delete()
-            session.query(TI).delete()
-            session.query(XCom).delete()
+            session.execute(delete(DagRun))
+            session.execute(delete(TI))
+        clear_db_xcom()
 
     def _assert_task_ids_match_states(self, dr, task_ids_to_states):
         """Helper that asserts task instances with a given id are in a given state"""
@@ -117,7 +113,7 @@ class TestBranchDayOfWeekOperator:
         )
 
         if AIRFLOW_V_3_0_1:
-            from airflow.exceptions import DownstreamTasksSkipped
+            from airflow.providers.common.compat.sdk import DownstreamTasksSkipped
 
             with pytest.raises(DownstreamTasksSkipped) as exc_info:
                 dag_maker.run_ti("make_choice", dr)
@@ -163,7 +159,7 @@ class TestBranchDayOfWeekOperator:
         )
 
         if AIRFLOW_V_3_0_1:
-            from airflow.exceptions import DownstreamTasksSkipped
+            from airflow.providers.common.compat.sdk import DownstreamTasksSkipped
 
             with pytest.raises(DownstreamTasksSkipped) as exc_info:
                 dag_maker.run_ti("make_choice", dr)
@@ -232,7 +228,7 @@ class TestBranchDayOfWeekOperator:
         )
 
         if AIRFLOW_V_3_0_1:
-            from airflow.exceptions import DownstreamTasksSkipped
+            from airflow.providers.common.compat.sdk import DownstreamTasksSkipped
 
             with pytest.raises(DownstreamTasksSkipped) as exc_info:
                 dag_maker.run_ti("make_choice", dr)
@@ -288,7 +284,7 @@ class TestBranchDayOfWeekOperator:
                 )
 
     @pytest.mark.parametrize(
-        "_,week_day,fail_msg",
+        ("_", "week_day", "fail_msg"),
         [
             ("string", "Thsday", "Thsday"),
             ("list", ["Monday", "Thsday"], "Thsday"),
@@ -338,7 +334,7 @@ class TestBranchDayOfWeekOperator:
         branch_op_ti = dr.get_task_instance(branch_op.task_id)
 
         if AIRFLOW_V_3_0_1:
-            from airflow.exceptions import DownstreamTasksSkipped
+            from airflow.providers.common.compat.sdk import DownstreamTasksSkipped
 
             with pytest.raises(DownstreamTasksSkipped) as exc_info:
                 branch_op_ti.run()

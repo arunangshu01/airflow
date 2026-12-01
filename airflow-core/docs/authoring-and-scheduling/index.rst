@@ -18,7 +18,7 @@
 Authoring and Scheduling
 =========================
 
-Here you can find detailed documentation about advanced authoring and scheduling Airflow dags.
+Here you can find detailed documentation about advanced authoring and scheduling Airflow Dags.
 It's recommended that you first review the pages in :doc:`core concepts </core-concepts/index>`
 
 .. _authoring-section:
@@ -31,8 +31,13 @@ It's recommended that you first review the pages in :doc:`core concepts </core-c
     deferring
     serializers
     connections
+    loops-and-mapped-tasks
     dynamic-task-mapping
+    loops
     assets
+    dag-result
+    Non-Python Task SDKs <language-sdks/index>
+    Writing Dags in YAML <yaml-dags>
 
 .. _scheduling-section:
 

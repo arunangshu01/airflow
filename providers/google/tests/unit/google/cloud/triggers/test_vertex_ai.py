@@ -34,7 +34,7 @@ from google.cloud.aiplatform_v1 import (
     types,
 )
 
-from airflow.exceptions import AirflowException
+from airflow.providers.common.compat.sdk import AirflowException
 from airflow.providers.google.cloud.hooks.vertex_ai.custom_job import CustomJobAsyncHook
 from airflow.providers.google.cloud.hooks.vertex_ai.pipeline_job import PipelineJobAsyncHook
 from airflow.providers.google.cloud.triggers.vertex_ai import (
@@ -42,6 +42,7 @@ from airflow.providers.google.cloud.triggers.vertex_ai import (
     CreateBatchPredictionJobTrigger,
     CreateHyperparameterTuningJobTrigger,
     CustomContainerTrainingJobTrigger,
+    CustomJobTrigger,
     CustomPythonPackageTrainingJobTrigger,
     CustomTrainingJobTrigger,
     RunPipelineJobTrigger,
@@ -113,6 +114,18 @@ def custom_training_job_trigger():
     )
 
 
+@pytest.fixture
+def custom_job_trigger():
+    return CustomJobTrigger(
+        gcp_conn_id=TEST_CONN_ID,
+        project_id=TEST_PROJECT_ID,
+        location=TEST_LOCATION,
+        custom_job_id=TEST_HPT_JOB_ID,
+        poll_interval=TEST_POLL_INTERVAL,
+        impersonation_chain=TEST_IMPERSONATION_CHAIN,
+    )
+
+
 @pytest_asyncio.fixture
 async def custom_job_async_hook():
     return CustomJobAsyncHook(
@@ -179,7 +192,7 @@ class TestBaseVertexAIJobTrigger:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "job_state, job_name, status, message",
+        ("job_state", "job_name", "status", "message"),
         [
             (
                 JobState.JOB_STATE_CANCELLED,
@@ -414,7 +427,7 @@ class TestRunPipelineJobTrigger:
                 "impersonation_chain": TEST_IMPERSONATION_CHAIN,
             },
         )
-        actual_data == expected_data
+        assert actual_data == expected_data
 
     @pytest.mark.asyncio
     async def test_async_hook(self, run_pipeline_job_trigger):
@@ -554,7 +567,7 @@ class TestCustomTrainingJobTrigger:
                 "impersonation_chain": TEST_IMPERSONATION_CHAIN,
             },
         )
-        actual_data == expected_data
+        assert actual_data == expected_data
 
     @pytest.mark.parametrize(
         "pipeline_state_value",
@@ -704,7 +717,7 @@ class TestCustomContainerTrainingJobTrigger:
                 "impersonation_chain": TEST_IMPERSONATION_CHAIN,
             },
         )
-        actual_data == expected_data
+        assert actual_data == expected_data
 
     @pytest.mark.parametrize(
         "pipeline_state_value",
@@ -859,7 +872,7 @@ class TestCustomPythonPackageTrainingJobTrigger:
                 "impersonation_chain": TEST_IMPERSONATION_CHAIN,
             },
         )
-        actual_data == expected_data
+        assert actual_data == expected_data
 
     @pytest.mark.parametrize(
         "pipeline_state_value",
@@ -998,3 +1011,20 @@ class TestCustomPythonPackageTrainingJobTrigger:
             pipeline_id=custom_python_package_training_job_trigger.job_id,
             poll_interval=custom_python_package_training_job_trigger.poll_interval,
         )
+
+
+class TestCustomJobTrigger:
+    def test_serialize(self, custom_job_trigger):
+        actual_data = custom_job_trigger.serialize()
+        expected_data = (
+            "airflow.providers.google.cloud.triggers.vertex_ai.CustomJobTrigger",
+            {
+                "project_id": TEST_PROJECT_ID,
+                "location": TEST_LOCATION,
+                "custom_job_id": TEST_HPT_JOB_ID,
+                "gcp_conn_id": TEST_CONN_ID,
+                "impersonation_chain": TEST_IMPERSONATION_CHAIN,
+                "poll_interval": TEST_POLL_INTERVAL,
+            },
+        )
+        assert actual_data == expected_data

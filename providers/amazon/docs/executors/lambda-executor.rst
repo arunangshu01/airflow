@@ -56,7 +56,7 @@ When a task is queued to run with the Lambda executor a Lambda function is async
 invoked with a payload containing the task key being run and the Airflow CLI
 command/workload to run. The Lambda function executes the task and then must
 publish a message to the SQS results queue with the same task key it received as well as
-the return code of the airflow task execution process. The Lambda executor periodically
+the return code of the Airflow task execution process. The Lambda executor periodically
 polls this SQS results queue for messages and updates its internal state with the results
 it receives. The Lambda function must also be configured with a Dead Letter Queue (DLQ) to
 which Lambda will automatically send messages to for invocations that fail to be processed,
@@ -64,6 +64,13 @@ for example due to the 15 minute max timeout of Lambda functions. The Lambda exe
 also poll this DLQ for messages and update the internal state with the results it receives.
 
 .. image:: ../img/lambda_executor.png
+
+Quotas
+------
+
+When working with the Lambda Executor it is important to be familiar with the AWS Lambda quotas
+as they may affect performance and scalability. For more information,
+please refer to the `official AWS Lambda documentation on quotas <http://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html>`__.
 
 .. _lambda_config-options:
 
@@ -122,7 +129,7 @@ provider package.
 The most secure method is to use IAM roles. When creating a Lambda Function
 Definition, you are able to select an execution role. This role needs
 permissions to publish messages to the SQS queues and to write to CloudWatchLogs
-or S3 if using AWS remote logging and/or using S3 to synchronize dags
+or S3 if using AWS remote logging and/or using S3 to synchronize Dags
 (e.g. ``CloudWatchLogsFullAccess`` or ``CloudWatchLogsFullAccessV2``).
 The AWS credentials used on the Scheduler need permissions to
 describe and invoke Lambda functions as well as to describe and read/delete
@@ -161,6 +168,26 @@ needed for your use case.
 It is also possible to build the image based of ``apache/airflow:latest``
  and the Lambda runtime can be included separately (follow steps `here <https://docs.aws.amazon.com/lambda/latest/dg/images-create.html#images-ric>`__).
 
+Writable paths and ``HOME``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A Lambda function's file system is read-only apart from ``/tmp``, which is why the provided
+Dockerfile sets ``AIRFLOW_HOME=/tmp/airflow``. Unless you attach an Amazon EFS file system to the
+function, anything that has to write at runtime has to write under ``/tmp``.
+
+A Lambda function also starts with no ``HOME`` set. Airflow itself does not need one, but third
+party libraries commonly write caches, credentials or downloaded components under the user's home
+directory and fail outright when it is missing. DuckDB is one example: installing an extension
+fails with ``IO Error: Can't find the home directory``. The provided Dockerfile sets ``HOME=/tmp/home``,
+and the provided ``app.py`` creates that directory when the function starts.
+
+It has to be created at runtime rather than in the image, because each execution environment gets a
+fresh ``/tmp`` and anything written there at build time is gone by the time the function runs.
+
+If you build your own image or supply your own handler, keep both halves. ``HOME`` has to point
+somewhere writable, which on Lambda means ``/tmp``, a directory below it, or a path on an attached
+EFS file system, and whatever you point it at has to exist before a task runs.
+
 
 .. include:: general.rst
   :start-after: .. BEGIN LOADING_DAGS_OVERVIEW
@@ -170,12 +197,12 @@ From S3 Bucket
 ^^^^^^^^^^^^^^
 
 Dags can be loaded from S3 when using the provided example app.py, which
-contains logic to synchronize the DAGs from S3 to the local filesystem of
+contains logic to synchronize the Dags from S3 to the local filesystem of
 the Lambda function (see the app.py code |appHandlerLink|).
 
 To load Dags from an S3 bucket add ``--build-arg s3_uri=YOUR_S3_URI`` in
 the docker build command. Replace ``YOUR_S3_URI`` with the URI of your S3
-bucket/path containing your dags. Make sure you have the appropriate
+bucket/path containing your Dags. Make sure you have the appropriate
 permissions to read from the bucket.
 
 .. code-block:: bash
@@ -325,12 +352,12 @@ Finally create the function:
 
 - ``AIRFLOW__DATABASE__SQL_ALCHEMY_CONN``, with the value being the PostgreSQL connection string in the following format using the values set during the `Database section <#create-the-rds-db-instance>`_ above:
 
-.. code-block:: bash
+.. include:: general.rst
+  :start-after: .. BEGIN SQL_ALCHEMY_CONN
+  :end-before: .. END SQL_ALCHEMY_CONN
 
-   postgresql+psycopg2://<username>:<password>@<endpoint>/<database_name>
 
-
-- ``AIRFLOW__LAMBDA_EXECUTOR__QUEUE_URL``, with the value being the URL of the SQS queue created above.
+- ``AIRFLOW__AWS_LAMBDA_EXECUTOR__QUEUE_URL``, with the value being the URL of the SQS queue created above.
 
 7. Add other configuration as necessary for Airflow generally (see `here <https://airflow.apache.org/docs/apache-airflow/stable/configurations-ref.html>`__), the Lambda executor (see :ref:`here <lambda_config-options>`) or for remote logging (see :ref:`here <lamba_logging>`). Note that any configuration changes should be made across the entire Airflow environment to keep configuration consistent.
 
@@ -359,3 +386,7 @@ To configure Airflow to utilize the Lambda Executor and leverage the resources w
 .. include:: general.rst
   :start-after: .. BEGIN INIT_DB
   :end-before: .. END INIT_DB
+
+.. include:: general.rst
+  :start-after: .. BEGIN TASK_INSTANCE_IDENTITY
+  :end-before: .. END TASK_INSTANCE_IDENTITY

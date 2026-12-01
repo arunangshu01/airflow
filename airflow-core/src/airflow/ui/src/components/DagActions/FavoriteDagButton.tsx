@@ -16,49 +16,28 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { Box } from "@chakra-ui/react";
-import { useCallback, useMemo } from "react";
+import type { ButtonProps } from "@chakra-ui/react";
 import { useTranslation } from "react-i18next";
-import { FiStar } from "react-icons/fi";
+import { MdStar, MdStarOutline } from "react-icons/md";
 
-import { useDagServiceGetDagsUi } from "openapi/queries";
-import { useFavoriteDag } from "src/queries/useFavoriteDag";
-import { useUnfavoriteDag } from "src/queries/useUnfavoriteDag";
+import { IconButton } from "src/system-components";
 
-import ActionButton from "../ui/ActionButton";
+import { useToggleFavoriteDag } from "src/queries/useToggleFavoriteDag";
 
 type FavoriteDagButtonProps = {
   readonly dagId: string;
-  readonly withText?: boolean;
-};
+  readonly isFavorite?: boolean;
+} & ButtonProps;
 
-export const FavoriteDagButton = ({ dagId, withText = true }: FavoriteDagButtonProps) => {
+export const FavoriteDagButton = ({ dagId, isFavorite = false, ...rest }: FavoriteDagButtonProps) => {
   const { t: translate } = useTranslation("dags");
-  const { data: favorites } = useDagServiceGetDagsUi({ isFavorite: true });
+  const { isLoading, toggleFavorite } = useToggleFavoriteDag(dagId);
 
-  const isFavorite = useMemo(
-    () => favorites?.dags.some((fav) => fav.dag_id === dagId) ?? false,
-    [favorites, dagId],
-  );
-
-  const { mutate: favoriteDag } = useFavoriteDag();
-  const { mutate: unfavoriteDag } = useUnfavoriteDag();
-
-  const onToggle = useCallback(() => {
-    const mutationFn = isFavorite ? unfavoriteDag : favoriteDag;
-
-    mutationFn({ dagId });
-  }, [dagId, isFavorite, favoriteDag, unfavoriteDag]);
+  const label = isFavorite ? translate("unfavoriteDag") : translate("favoriteDag");
 
   return (
-    <Box>
-      <ActionButton
-        actionName={isFavorite ? translate("unfavoriteDag") : translate("favoriteDag")}
-        icon={<FiStar style={{ fill: isFavorite ? "blue" : "none" }} />}
-        onClick={onToggle}
-        text={isFavorite ? translate("unfavoriteDag") : translate("favoriteDag")}
-        withText={withText}
-      />
-    </Box>
+    <IconButton {...rest} label={label} loading={isLoading} onClick={() => toggleFavorite(isFavorite)}>
+      {isFavorite ? <MdStar /> : <MdStarOutline />}
+    </IconButton>
   );
 };

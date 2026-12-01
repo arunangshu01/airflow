@@ -25,13 +25,15 @@
 # lib.)  This is required by some IDEs to resolve the import paths.
 __path__ = __import__("pkgutil").extend_path(__path__, __name__)
 
-__version__ = "3.1.0"
+__version__ = "3.5.0"
 
 
 import os
 import sys
 import warnings
 from typing import TYPE_CHECKING
+
+from airflow.utils.deprecation_tools import DeprecatedImportWarning
 
 if os.environ.get("_AIRFLOW_PATCH_GEVENT"):
     # If you are using gevents and start airflow webserver, you might want to run gevent monkeypatching
@@ -66,8 +68,6 @@ __all__ = [
     "DAG",
     "Asset",
     "XComArg",
-    # TODO: Remove this module in Airflow 3.2
-    "Dataset",
 ]
 
 # Perform side-effects unless someone has explicitly opted out before import
@@ -80,21 +80,21 @@ if not os.environ.get("_AIRFLOW__AS_LIBRARY", None):
 
 # Things to lazy import in form {local_name: ('target_module', 'target_name', 'deprecated')}
 __lazy_imports: dict[str, tuple[str, str, bool]] = {
-    "DAG": (".models.dag", "DAG", False),
-    "Asset": (".assets", "Asset", False),
-    "XComArg": (".models.xcom_arg", "XComArg", False),
+    "DAG": (".sdk", "DAG", False),
+    "Asset": (".sdk", "Asset", False),
+    "XComArg": (".sdk", "XComArg", False),
     "version": (".version", "", False),
     # Deprecated lazy imports
     "AirflowException": (".exceptions", "AirflowException", True),
-    "Dataset": (".sdk.definitions.asset", "Asset", True),
+    "Trace": (".observability.trace", "Trace", True),
+    "metrics": (".observability.metrics", "", True),
+    "traces": ("._shared.observability.traces", "", True),
 }
 if TYPE_CHECKING:
     # These objects are imported by PEP-562, however, static analyzers and IDE's
     # have no idea about typing of these objects.
     # Add it under TYPE_CHECKING block should help with it.
-    from airflow.models.dag import DAG
-    from airflow.models.xcom_arg import XComArg
-    from airflow.sdk.definitions.asset import Asset, Dataset
+    from airflow.sdk import DAG, Asset, XComArg
 
 
 def __getattr__(name: str):
@@ -106,7 +106,7 @@ def __getattr__(name: str):
         warnings.warn(
             f"Import {name!r} directly from the airflow module is deprecated and "
             f"will be removed in the future. Please import it from 'airflow{module_path}.{attr_name}'.",
-            DeprecationWarning,
+            DeprecatedImportWarning,
             stacklevel=2,
         )
 

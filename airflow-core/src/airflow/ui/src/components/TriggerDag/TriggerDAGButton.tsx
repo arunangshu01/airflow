@@ -16,46 +16,189 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { Box } from "@chakra-ui/react";
-import { useDisclosure } from "@chakra-ui/react";
-import { useTranslation } from "react-i18next";
-import { FiPlay } from "react-icons/fi";
+import { useState } from "react";
 
-import ActionButton from "../ui/ActionButton";
+import { Button, ButtonGroup, useDisclosure } from "@chakra-ui/react";
+import type { DagRunType } from "openapi-gen/requests/types.gen";
+import { useTranslation } from "react-i18next";
+import { FiChevronDown, FiPlay } from "react-icons/fi";
+import { useParams } from "react-router-dom";
+
+import { useDagRunServiceGetDagRun } from "openapi/queries";
+
+import { IconButton, Menu, Tooltip } from "src/system-components";
+
+import { useTrigger } from "src/queries/useTrigger";
+import { hasDagRunConfig } from "src/utils";
+
 import TriggerDAGModal from "./TriggerDAGModal";
 
-type Props = {
+type TriggerDAGButtonProps = {
+  readonly allowedRunTypes?: Array<DagRunType> | null;
   readonly dagDisplayName: string;
   readonly dagId: string;
-  readonly isPaused: boolean;
+  readonly variant?: "ghost" | "outline";
   readonly withText?: boolean;
 };
 
-const TriggerDAGButton: React.FC<Props> = ({ dagDisplayName, dagId, isPaused, withText = true }) => {
+export const TriggerDAGButton = ({
+  allowedRunTypes,
+  dagDisplayName,
+  dagId,
+  variant = "ghost",
+  withText = false,
+}: TriggerDAGButtonProps) => {
+  const isManualRunDenied =
+    allowedRunTypes !== null && allowedRunTypes !== undefined && !allowedRunTypes.includes("manual");
   const { onClose, onOpen, open } = useDisclosure();
   const { t: translate } = useTranslation("components");
+  const { runId } = useParams();
+  const [prefillConfig, setPrefillConfig] = useState<
+    | {
+        conf: Record<string, unknown> | undefined;
+        logicalDate: string | undefined;
+        runId: string;
+      }
+    | undefined
+  >(undefined);
+
+  // Check if there's a selected DAG Run
+  const { data: selectedDagRun } = useDagRunServiceGetDagRun(
+    {
+      dagId,
+      dagRunId: runId ?? "",
+    },
+    undefined,
+    { enabled: Boolean(dagId) && Boolean(runId) },
+  );
+
+  const { triggerDagRun } = useTrigger({ dagId, onSuccessConfirm: () => undefined });
+
+  // Re-run immediately with the selected run's config, without opening the form. A fresh run id and
+  // logical date are generated server-side, so only the config carries over.
+  const handleTriggerAgainWithConfig = () => {
+    if (selectedDagRun) {
+      triggerDagRun({
+        conf: JSON.stringify(selectedDagRun.conf ?? {}),
+        dagRunId: "",
+        dataIntervalEnd: "",
+        dataIntervalMode: "auto",
+        dataIntervalStart: "",
+        logicalDate: "",
+        note: "",
+        partitionKey: undefined,
+      });
+    }
+  };
+
+  const handleEditConfigAndTrigger = () => {
+    if (selectedDagRun) {
+      setPrefillConfig({
+        conf: selectedDagRun.conf ?? undefined,
+        logicalDate: selectedDagRun.logical_date ?? undefined,
+        runId: selectedDagRun.dag_run_id,
+      });
+      onOpen();
+    }
+  };
+
+  const handleNormalTrigger = () => {
+    setPrefillConfig(undefined);
+    onOpen();
+  };
+
+  const handleModalClose = () => {
+    setPrefillConfig(undefined);
+    onClose();
+  };
+
+  // A run triggered without a config comes back as an empty object `{}`, which must not count as
+  // "has config", so the trigger stays a single click; `hasDagRunConfig` ignores an empty config.
+  const hasConfigOptions = hasDagRunConfig(selectedDagRun?.conf);
+
+  const triggerButton = withText ? (
+    <Button
+      aria-label={translate("triggerDag.title")}
+      // Square off the shared edges by hand: the main button keeps its left radius only
+      borderRightRadius={hasConfigOptions ? "none" : undefined}
+      data-testid="trigger-dag-button"
+      disabled={isManualRunDenied}
+      onClick={handleNormalTrigger}
+      variant={variant}
+    >
+      <FiPlay />
+      {translate("triggerDag.button")}
+    </Button>
+  ) : (
+    <IconButton
+      aria-label={translate("triggerDag.title")}
+      // Square off the shared edges by hand: the caret keeps its right radius only.
+      borderRightRadius={hasConfigOptions ? "none" : undefined}
+      data-testid="trigger-dag-button"
+      disabled={isManualRunDenied}
+      onClick={handleNormalTrigger}
+      variant={variant}
+    >
+      <FiPlay />
+    </IconButton>
+  );
+
+  const triggerButtonWithTooltip = (
+    <Tooltip
+      content={isManualRunDenied ? translate("triggerDag.manualRunDenied") : translate("triggerDag.button")}
+      disabled={withText ? !isManualRunDenied : undefined}
+    >
+      {triggerButton}
+    </Tooltip>
+  );
 
   return (
-    <Box>
-      <ActionButton
-        actionName={translate("triggerDag.title")}
-        colorPalette="blue"
-        icon={<FiPlay />}
-        onClick={onOpen}
-        text={translate("triggerDag.button")}
-        variant="solid"
-        withText={withText}
-      />
+    <>
+      {hasConfigOptions ? (
+        <ButtonGroup attached>
+          {triggerButtonWithTooltip}
+          <Menu.Root
+            tooltipLabel={
+              isManualRunDenied
+                ? translate("triggerDag.manualRunDenied")
+                : translate("triggerDag.triggerOptions")
+            }
+          >
+            <Menu.Trigger asChild>
+              <IconButton
+                aria-label={translate("triggerDag.triggerOptions")}
+                // Drop the left radius and border so the shared edge is a single divider, not a
+                // doubled 2px line from both buttons' borders stacking.
+                borderLeftRadius="none"
+                borderLeftWidth="0"
+                data-testid="trigger-dag-options-button"
+                disabled={isManualRunDenied}
+                variant={variant}
+              >
+                <FiChevronDown />
+              </IconButton>
+            </Menu.Trigger>
+            <Menu.Content>
+              <Menu.Item onClick={handleTriggerAgainWithConfig} value="triggerAgainWithConfig">
+                {translate("triggerDag.triggerAgainWithConfig")}
+              </Menu.Item>
+              <Menu.Item onClick={handleEditConfigAndTrigger} value="editConfigAndTrigger">
+                {translate("triggerDag.editConfigAndTrigger")}
+              </Menu.Item>
+            </Menu.Content>
+          </Menu.Root>
+        </ButtonGroup>
+      ) : (
+        triggerButtonWithTooltip
+      )}
 
       <TriggerDAGModal
         dagDisplayName={dagDisplayName}
         dagId={dagId}
-        isPaused={isPaused}
-        onClose={onClose}
+        onClose={handleModalClose}
         open={open}
+        prefillConfig={prefillConfig}
       />
-    </Box>
+    </>
   );
 };
-
-export default TriggerDAGButton;

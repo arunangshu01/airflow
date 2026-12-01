@@ -21,13 +21,11 @@ import heapq
 import io
 import itertools
 import logging
-import logging.config
 import os
-import re
 from http import HTTPStatus
 from importlib import reload
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from unittest import mock
 from unittest.mock import patch
 
@@ -37,15 +35,15 @@ import pytest
 from pydantic import TypeAdapter
 from pydantic.v1.utils import deep_update
 from requests.adapters import Response
+from sqlalchemy import delete
 
+from airflow import settings
 from airflow.config_templates.airflow_local_settings import DEFAULT_LOGGING_CONFIG
 from airflow.executors import executor_constants, executor_loader
 from airflow.jobs.job import Job
 from airflow.jobs.triggerer_job_runner import TriggererJobRunner
-from airflow.models.dag_version import DagVersion
 from airflow.models.dagrun import DagRun
 from airflow.models.taskinstance import TaskInstance
-from airflow.models.taskinstancehistory import TaskInstanceHistory
 from airflow.models.trigger import Trigger
 from airflow.providers.standard.operators.python import PythonOperator
 from airflow.utils.log.file_task_handler import (
@@ -64,6 +62,7 @@ from airflow.utils.log.file_task_handler import (
     _log_stream_to_parsed_log_stream,
     _stream_lines_by_chunk,
 )
+from airflow.utils.log.log_stream_accumulator import LogStreamAccumulator
 from airflow.utils.log.logging_mixin import set_context
 from airflow.utils.net import get_hostname
 from airflow.utils.session import create_session
@@ -71,6 +70,7 @@ from airflow.utils.state import State, TaskInstanceState
 from airflow.utils.types import DagRunType
 
 from tests_common.test_utils.config import conf_vars
+from tests_common.test_utils.db import clear_db_connections, clear_db_runs
 from tests_common.test_utils.file_task_handler import (
     convert_list_to_stream,
     extract_events,
@@ -78,22 +78,45 @@ from tests_common.test_utils.file_task_handler import (
 )
 from tests_common.test_utils.markers import skip_if_force_lowest_dependencies_marker
 
-pytestmark = pytest.mark.db_test
+if TYPE_CHECKING:
+    from collections.abc import Generator
+
+pytestmark = [pytest.mark.db_test]
 
 DEFAULT_DATE = pendulum.datetime(2016, 1, 1)
 TASK_LOGGER = "airflow.task"
 FILE_TASK_HANDLER = "task"
 
 
+@pytest.fixture(autouse=True)
+def cleanup_tables():
+    clear_db_runs()
+    clear_db_connections()
+    yield
+    clear_db_runs()
+    clear_db_connections()
+
+
+def _tracking_stream(lines: list[str]) -> tuple[Generator[str, None, None], list[str]]:
+    """Return a stream of ``lines`` and the list of lines pulled from it so far."""
+    pulled: list[str] = []
+
+    def gen() -> Generator[str, None, None]:
+        for line in lines:
+            pulled.append(line)
+            yield line
+
+    return gen(), pulled
+
+
 class TestFileTaskLogHandler:
     def clean_up(self):
         with create_session() as session:
-            session.query(DagRun).delete()
-            session.query(TaskInstance).delete()
+            session.execute(delete(DagRun))
+            session.execute(delete(TaskInstance))
 
     def setup_method(self):
-        logging.config.dictConfig(DEFAULT_LOGGING_CONFIG)
-        logging.root.disabled = False
+        settings.configure_logging()
         self.clean_up()
         # We use file task handler by default.
 
@@ -108,23 +131,24 @@ class TestFileTaskLogHandler:
         handler = handlers[0]
         assert handler.name == FILE_TASK_HANDLER
 
-    @pytest.mark.xfail(reason="TODO: Needs to be ported over to the new structlog based logging")
     def test_file_task_handler_when_ti_value_is_invalid(self, dag_maker):
         def task_callable(ti):
             ti.log.info("test")
 
         with dag_maker("dag_for_testing_file_task_handler", schedule=None):
-            task = PythonOperator(
+            PythonOperator(
                 task_id="task_for_testing_file_log_handler",
                 python_callable=task_callable,
             )
 
         dagrun = dag_maker.create_dagrun()
-        dag_version = DagVersion.get_latest_version(dagrun.dag_id)
-        ti = TaskInstance(task=task, run_id=dagrun.run_id, dag_version_id=dag_version.id)
+        ti = dagrun.task_instances[0]
 
-        logger = ti.log
-        ti.log.disabled = False
+        ti.try_number = 1
+        ti.state = State.RUNNING
+
+        logger = logging.getLogger(TASK_LOGGER)
+        logger.disabled = False
 
         file_handler = next(
             (handler for handler in logger.handlers if handler.name == FILE_TASK_HANDLER), None
@@ -137,9 +161,9 @@ class TestFileTaskLogHandler:
         log_filename = file_handler.handler.baseFilename
 
         assert os.path.isfile(log_filename)
-        assert log_filename.endswith("0.log"), log_filename
+        assert log_filename.endswith("1.log"), log_filename
 
-        ti.run(ignore_ti_state=True)
+        logger.info("test")
 
         file_handler.flush()
         file_handler.close()
@@ -156,24 +180,24 @@ class TestFileTaskLogHandler:
         # Remove the generated tmp log file.
         os.remove(log_filename)
 
-    def test_file_task_handler_when_ti_is_skipped(self, dag_maker):
+    @pytest.mark.parametrize("ti_state", [TaskInstanceState.SKIPPED, TaskInstanceState.UPSTREAM_FAILED])
+    def test_file_task_handler_when_ti_is_not_run(self, dag_maker, ti_state):
         def task_callable(ti):
             ti.log.info("test")
 
         with dag_maker("dag_for_testing_file_task_handler", schedule=None):
-            task = PythonOperator(
+            PythonOperator(
                 task_id="task_for_testing_file_log_handler",
                 python_callable=task_callable,
             )
         dagrun = dag_maker.create_dagrun()
-        dag_version = DagVersion.get_latest_version(dagrun.dag_id)
-        ti = TaskInstance(task=task, run_id=dagrun.run_id, dag_version_id=dag_version.id)
+        ti = dagrun.task_instances[0]
 
         ti.try_number = 0
-        ti.state = State.SKIPPED
+        ti.state = ti_state
 
-        logger = ti.log
-        ti.log.disabled = False
+        logger = logging.getLogger(TASK_LOGGER)
+        logger.disabled = False
 
         file_handler = next(
             (handler for handler in logger.handlers if handler.name == FILE_TASK_HANDLER), None
@@ -195,7 +219,6 @@ class TestFileTaskLogHandler:
         # Remove the generated tmp log file.
         os.remove(log_filename)
 
-    @pytest.mark.xfail(reason="TODO: Needs to be ported over to the new structlog based logging")
     def test_file_task_handler(self, dag_maker, session):
         def task_callable(ti):
             ti.log.info("test")
@@ -210,9 +233,11 @@ class TestFileTaskLogHandler:
 
         (ti,) = dagrun.get_task_instances(session=session)
         ti.try_number += 1
+        ti.state = State.RUNNING
         session.flush()
-        logger = ti.log
-        ti.log.disabled = False
+
+        logger = logging.getLogger(TASK_LOGGER)
+        logger.disabled = False
 
         file_handler = next(
             (handler for handler in logger.handlers if handler.name == FILE_TASK_HANDLER), None
@@ -226,7 +251,7 @@ class TestFileTaskLogHandler:
         assert os.path.isfile(log_filename)
         assert log_filename.endswith("1.log"), log_filename
 
-        ti.run(ignore_ti_state=True)
+        logger.info("test")
 
         file_handler.flush()
         file_handler.close()
@@ -234,14 +259,12 @@ class TestFileTaskLogHandler:
         assert hasattr(file_handler, "read")
         log_handler_output_stream, metadata = file_handler.read(ti, 1)
         assert isinstance(metadata, dict)
-        target_re = re.compile(r"\A\[[^\]]+\] {test_log_handlers.py:\d+} INFO - test\Z")
+
+        log_events = extract_events(log_handler_output_stream)
 
         # We should expect our log line from the callable above to appear in
-        # the logs we read back
-
-        assert any(re.search(target_re, e) for e in extract_events(log_handler_output_stream)), (
-            f"Logs were {log_handler_output_stream}"
-        )
+        # the logs we read back. With structlog, the message might be simpler.
+        assert "test" in log_events, f"Expected 'test' to appear in logs, but got {log_events}"
 
         # Remove the generated tmp log file.
         os.remove(log_filename)
@@ -283,8 +306,9 @@ class TestFileTaskLogHandler:
         else:
             path_to_executor_class = executors_mapping.get(executor_name)
 
-        with patch(f"{path_to_executor_class}.get_task_log", return_value=([], [])) as mock_get_task_log:
-            mock_get_task_log.return_value = ([], [])
+        with patch(
+            f"{path_to_executor_class}.get_streaming_task_log", return_value=([], [])
+        ) as mock_get_streaming_task_log:
             ti = create_task_instance(
                 dag_id="dag_for_testing_multiple_executors",
                 task_id="task_for_testing_multiple_executors",
@@ -295,8 +319,8 @@ class TestFileTaskLogHandler:
                 ti.executor = executor_name
             ti.try_number = 1
             ti.state = TaskInstanceState.RUNNING
-            logger = ti.log
-            ti.log.disabled = False
+            logger = logging.getLogger(TASK_LOGGER)
+            logger.disabled = False
 
             file_handler = next(
                 (handler for handler in logger.handlers if handler.name == FILE_TASK_HANDLER), None
@@ -318,7 +342,7 @@ class TestFileTaskLogHandler:
             assert hasattr(file_handler, "read")
             file_handler.read(ti)
             os.remove(log_filename)
-            mock_get_task_log.assert_called_once()
+            mock_get_streaming_task_log.assert_called_once()
 
             if executor_name is None:
                 mock_get_default_executor.assert_called_once()
@@ -328,24 +352,53 @@ class TestFileTaskLogHandler:
                 mock_get_default_executor.assert_not_called()
                 mock_load_executor.assert_called_once_with(executor_name)
 
+    @pytest.mark.parametrize(
+        ("dag_id", "ti_executor", "expected"),
+        [
+            pytest.param("team_a_dag", None, ("LocalExecutor", "team_a"), id="team-default"),
+            pytest.param("team_b_dag", None, ("CeleryExecutor", "team_b"), id="other-team-default"),
+            pytest.param("team_a_dag", "LocalExecutor", ("LocalExecutor", "team_a"), id="team-named"),
+            pytest.param("team_a_dag", "CeleryExecutor", ("CeleryExecutor", None), id="global-named"),
+            pytest.param("global_dag", None, ("CeleryExecutor", None), id="no-team"),
+        ],
+    )
+    @conf_vars(
+        {
+            ("core", "multi_team"): "True",
+            ("core", "executor"): "CeleryExecutor;team_a=LocalExecutor;team_b=CeleryExecutor",
+        }
+    )
+    def test_get_executor_uses_the_teams_executor(self, dag_id, ti_executor, expected, clean_executor_loader):
+        teams = {"team_a_dag": "team_a", "team_b_dag": "team_b"}
+        ti = mock.MagicMock(dag_id=dag_id, executor=ti_executor)
+        handler = FileTaskHandler("")
+        handler.executor_instances = {}
+        with (
+            mock.patch.object(executor_loader.ExecutorLoader, "_validate_teams_exist_in_database"),
+            mock.patch("airflow.models.dag.DagModel.get_team_name", side_effect=teams.get),
+            mock.patch.object(executor_loader.ExecutorLoader, "load_executor") as load_executor,
+        ):
+            handler._get_executor(ti)
+        (executor_name,), _ = load_executor.call_args
+        assert (executor_name.alias, executor_name.team_name) == expected
+
     def test_file_task_handler_running(self, dag_maker):
         def task_callable(ti):
             ti.log.info("test")
 
         with dag_maker("dag_for_testing_file_task_handler", schedule=None):
-            task = PythonOperator(
+            PythonOperator(
                 task_id="task_for_testing_file_log_handler",
                 python_callable=task_callable,
             )
         dagrun = dag_maker.create_dagrun()
-        dag_version = DagVersion.get_latest_version(dagrun.dag_id)
-        ti = TaskInstance(task=task, run_id=dagrun.run_id, dag_version_id=dag_version.id)
+        ti = dagrun.task_instances[0]
 
         ti.try_number = 2
         ti.state = State.RUNNING
 
-        logger = ti.log
-        ti.log.disabled = False
+        logger = logging.getLogger(TASK_LOGGER)
+        logger.disabled = False
 
         file_handler = next(
             (handler for handler in logger.handlers if handler.name == FILE_TASK_HANDLER), None
@@ -385,19 +438,18 @@ class TestFileTaskLogHandler:
         update_conf = {"handlers": {"task": {"max_bytes": max_bytes_size, "backup_count": 1}}}
         reset_log_config(update_conf)
         with dag_maker("dag_for_testing_file_task_handler_rotate_size_limit"):
-            task = PythonOperator(
+            PythonOperator(
                 task_id="task_for_testing_file_log_handler_rotate_size_limit",
                 python_callable=task_callable,
             )
         dagrun = dag_maker.create_dagrun()
-        dag_version = DagVersion.get_latest_version(dagrun.dag_id)
-        ti = TaskInstance(task=task, run_id=dagrun.run_id, dag_version_id=dag_version.id)
+        ti = dagrun.task_instances[0]
 
         ti.try_number = 1
         ti.state = State.RUNNING
 
-        logger = ti.log
-        ti.log.disabled = False
+        logger = logging.getLogger(TASK_LOGGER)
+        logger.disabled = False
 
         file_handler = next(
             (handler for handler in logger.handlers if handler.name == FILE_TASK_HANDLER), None
@@ -413,7 +465,7 @@ class TestFileTaskLogHandler:
         assert log_filename.endswith("1.log"), log_filename
 
         # mock to generate 2000 lines of log, the total size is larger than max_bytes_size
-        for i in range(1, 2000):
+        for i in range(1, 3000):
             logger.info("this is a Test. %s", i)
 
         # this is the rotate log file
@@ -467,7 +519,132 @@ class TestFileTaskLogHandler:
         log_handler_output_stream, metadata = fth._read(ti=local_log_file_read, try_number=1)
         mock_read_local.assert_called_with(path)
         assert extract_events(log_handler_output_stream) == ["the log"]
-        assert metadata == {"end_of_log": True, "log_pos": 1}
+        assert metadata == {"end_of_log": True}
+
+    @patch("airflow.utils.log.file_task_handler.FileTaskHandler._read_from_local")
+    def test__read_when_local_respects_log_pos_metadata(self, mock_read_local, create_task_instance):
+        path = Path(
+            "dag_id=dag_for_testing_local_log_read/run_id=scheduled__2016-01-01T00:00:00+00:00/task_id=task_for_testing_local_log_read/attempt=1.log"
+        )
+        mock_read_local.return_value = (
+            ["the messages"],
+            [convert_list_to_stream(["line 1", "line 2", "line 3"])],
+        )
+        local_log_file_read = create_task_instance(
+            dag_id="dag_for_testing_local_log_read",
+            task_id="task_for_testing_local_log_read",
+            run_type=DagRunType.SCHEDULED,
+            logical_date=DEFAULT_DATE,
+        )
+        fth = FileTaskHandler("")
+
+        log_handler_output_stream, metadata = fth._read(
+            ti=local_log_file_read,
+            try_number=1,
+            metadata={"log_pos": 2},
+        )
+
+        mock_read_local.assert_called_with(path)
+
+        # Should resume from the third line only.
+        assert extract_events(log_handler_output_stream) == ["line 3"]
+        assert metadata == {"end_of_log": True}
+
+    @pytest.mark.parametrize(
+        ("ti_state", "ti_try_number", "expected_metadata"),
+        [
+            pytest.param(
+                TaskInstanceState.RUNNING,
+                1,
+                {"end_of_log": False, "log_pos": 3},
+                id="running-current-try",
+            ),
+            pytest.param(
+                TaskInstanceState.DEFERRED,
+                1,
+                {"end_of_log": False, "log_pos": 3},
+                id="deferred-current-try",
+            ),
+            pytest.param(TaskInstanceState.RUNNING, 2, {"end_of_log": True}, id="running-older-try"),
+            pytest.param(TaskInstanceState.SUCCESS, 1, {"end_of_log": True}, id="success"),
+            pytest.param(TaskInstanceState.FAILED, 1, {"end_of_log": True}, id="failed"),
+        ],
+    )
+    def test__read_accumulates_only_unfinished_reads(
+        self, ti_state, ti_try_number, expected_metadata, create_task_instance
+    ):
+        ti = create_task_instance(
+            dag_id="dag_for_testing_local_log_read",
+            task_id="task_for_testing_local_log_read",
+            run_type=DagRunType.SCHEDULED,
+            logical_date=DEFAULT_DATE,
+            state=ti_state,
+        )
+        ti.try_number = ti_try_number
+        source, pulled = _tracking_stream(["line 1", "line 2", "line 3"])
+        fth = FileTaskHandler("")
+
+        with (
+            patch.object(fth, "_read_from_local", return_value=(["the messages"], [source])),
+            patch.object(fth, "_read_from_logs_server", return_value=([], [])),
+            patch.object(fth, "_get_executor") as get_executor,
+            patch(
+                "airflow.utils.log.file_task_handler.LogStreamAccumulator", wraps=LogStreamAccumulator
+            ) as accumulator,
+        ):
+            get_executor.return_value.get_streaming_task_log.return_value = ([], [])
+            log_handler_output_stream, metadata = fth._read(ti=ti, try_number=1)
+
+            accumulated = not expected_metadata["end_of_log"]
+            assert len(pulled) == (3 if accumulated else 0)
+            assert accumulator.called is accumulated
+            assert extract_events(log_handler_output_stream) == ["line 1", "line 2", "line 3"]
+        assert metadata == expected_metadata
+
+    @pytest.mark.parametrize(
+        ("ti_state", "expected_metadata"),
+        [
+            pytest.param(TaskInstanceState.SUCCESS, {"end_of_log": True}, id="finished"),
+            pytest.param(
+                TaskInstanceState.RUNNING,
+                {"end_of_log": False, "log_pos": 3},
+                id="running-follow-up-poll",
+            ),
+        ],
+    )
+    @patch("airflow.utils.log.file_task_handler.FileTaskHandler._read_from_local")
+    def test_read_respects_log_pos_metadata(
+        self, mock_read_local, ti_state, expected_metadata, create_task_instance
+    ):
+        """The public `read()` wrapper must accept the `islice` stream `_read()` returns for log_pos reads."""
+        mock_read_local.return_value = (
+            ["the messages"],
+            [convert_list_to_stream(["line 1", "line 2", "line 3"])],
+        )
+        local_log_file_read = create_task_instance(
+            dag_id="dag_for_testing_local_log_read",
+            task_id="task_for_testing_local_log_read",
+            run_type=DagRunType.SCHEDULED,
+            logical_date=DEFAULT_DATE,
+            state=ti_state,
+        )
+        local_log_file_read.try_number = 1
+        fth = FileTaskHandler("")
+
+        with (
+            patch.object(fth, "_read_from_logs_server", return_value=([], [])),
+            patch.object(fth, "_get_executor") as get_executor,
+        ):
+            get_executor.return_value.get_streaming_task_log.return_value = ([], [])
+            log_handler_output_stream, metadata = fth.read(
+                local_log_file_read,
+                try_number=1,
+                metadata={"log_pos": 2},
+            )
+
+        # Should resume from the third line only.
+        assert extract_events(log_handler_output_stream) == ["line 3"]
+        assert metadata == expected_metadata
 
     def test__read_from_local(self, tmp_path):
         """Tests the behavior of method _read_from_local"""
@@ -475,7 +652,7 @@ class TestFileTaskLogHandler:
         path2 = tmp_path / "hello1.log.suffix.log"
         path1.write_text("file1 content\nfile1 content2")
         path2.write_text("file2 content\nfile2 content2")
-        fth = FileTaskHandler("")
+        fth = FileTaskHandler(str(tmp_path))
         log_source_info, log_streams = fth._read_from_local(path1)
         assert log_source_info == [str(path1), str(path2)]
         assert len(log_streams) == 2
@@ -483,7 +660,7 @@ class TestFileTaskLogHandler:
         assert list(log_streams[1]) == ["file2 content", "file2 content2"]
 
     @pytest.mark.parametrize(
-        "remote_logs, local_logs, served_logs_checked",
+        ("remote_logs", "local_logs", "served_logs_checked"),
         [
             (True, True, False),
             (True, False, False),
@@ -510,20 +687,20 @@ class TestFileTaskLogHandler:
             logical_date=DEFAULT_DATE,
         )
         ti.state = TaskInstanceState.SUCCESS  # we're testing scenario when task is done
-        expected_logs = ["::group::Log message source details", "::endgroup::"]
         with conf_vars({("core", "executor"): executor_name}):
             reload(executor_loader)
             fth = FileTaskHandler("")
             if remote_logs:
                 fth._read_remote_logs = mock.Mock()
                 fth._read_remote_logs.return_value = ["found remote logs"], ["remote\nlog\ncontent"]
-                expected_logs.extend(
-                    [
-                        "remote",
-                        "log",
-                        "content",
-                    ]
-                )
+                expected_logs = [
+                    "::group::Log message source details",
+                    "found remote logs",
+                    "::endgroup::",
+                    "remote",
+                    "log",
+                    "content",
+                ]
             if local_logs:
                 fth._read_from_local = mock.Mock()
                 fth._read_from_local.return_value = (
@@ -532,13 +709,14 @@ class TestFileTaskLogHandler:
                 )
                 # only when not read from remote and TI is unfinished will read from local
                 if not remote_logs:
-                    expected_logs.extend(
-                        [
-                            "local",
-                            "log",
-                            "content",
-                        ]
-                    )
+                    expected_logs = [
+                        "::group::Log message source details",
+                        "found local logs",
+                        "::endgroup::",
+                        "local",
+                        "log",
+                        "content",
+                    ]
             fth._read_from_logs_server = mock.Mock()
             fth._read_from_logs_server.return_value = (
                 ["this message"],
@@ -546,13 +724,14 @@ class TestFileTaskLogHandler:
             )
             # only when not read from remote and not read from local will read from logs server
             if served_logs_checked:
-                expected_logs.extend(
-                    [
-                        "this",
-                        "log",
-                        "content",
-                    ]
-                )
+                expected_logs = [
+                    "::group::Log message source details",
+                    "this message",
+                    "::endgroup::",
+                    "this",
+                    "log",
+                    "content",
+                ]
 
             logs, metadata = fth._read(ti=ti, try_number=1)
         if served_logs_checked:
@@ -560,16 +739,17 @@ class TestFileTaskLogHandler:
         else:
             fth._read_from_logs_server.assert_not_called()
         assert extract_events(logs, False) == expected_logs
-        assert metadata == {"end_of_log": True, "log_pos": 3}
+        assert metadata == {"end_of_log": True}
 
-    @pytest.mark.parametrize("is_tih", [False, True])
-    def test_read_served_logs(self, is_tih, create_task_instance):
+    @pytest.mark.parametrize("is_historical", [False, True])
+    def test_read_served_logs(self, is_historical, create_task_instance, session):
         ti = create_task_instance(
             state=TaskInstanceState.SUCCESS,
             hostname="test_hostname",
         )
-        if is_tih:
-            ti = TaskInstanceHistory(ti, ti.state)
+        if is_historical:
+            ti.prepare_db_for_next_try(session)
+            session.flush()
         fth = FileTaskHandler("")
         sources, _ = fth._read_from_logs_server(ti, "test.log")
         assert len(sources) > 0
@@ -594,6 +774,7 @@ class TestFileTaskLogHandler:
             session.add(t)
             ti.triggerer = t
             t.task_instance = ti
+            session.flush()
         h = FileTaskHandler(base_log_folder=os.fspath(tmp_path))
         h.set_context(ti)
         expected = "dag_id=test_fth/run_id=test/task_id=dummy/attempt=0.log"
@@ -601,6 +782,74 @@ class TestFileTaskLogHandler:
             expected += f".trigger.{job.id}.log"
         actual = h.handler.baseFilename
         assert actual == os.fspath(tmp_path / expected)
+
+    @skip_if_force_lowest_dependencies_marker
+    def test_read_remote_logs_with_real_s3_remote_log_io(self, monkeypatch, create_task_instance, session):
+        """Test _read_remote_logs method using real S3RemoteLogIO with mock AWS"""
+        import tempfile
+
+        import boto3
+        from moto import mock_aws
+
+        from airflow.models.connection import Connection
+        from airflow.providers.amazon.aws.log.s3_task_handler import S3RemoteLogIO
+
+        def setup_mock_aws():
+            """Set up mock AWS S3 bucket and connection."""
+            s3_client = boto3.client("s3", region_name="us-east-1")
+            s3_client.create_bucket(Bucket="test-airflow-logs")
+            return s3_client
+
+        with mock_aws():
+            aws_conn = Connection(
+                conn_id="aws_s3_conn",
+                conn_type="aws",
+                login="test_access_key",
+                password="test_secret_key",
+                extra='{"region_name": "us-east-1"}',
+            )
+            session.add(aws_conn)
+            session.commit()
+            s3_client = setup_mock_aws()
+
+            ti = create_task_instance(
+                dag_id="test_dag_s3_remote_logs",
+                task_id="test_task_s3_remote_logs",
+                run_type=DagRunType.SCHEDULED,
+                logical_date=DEFAULT_DATE,
+            )
+            ti.try_number = 1
+
+            with tempfile.TemporaryDirectory() as temp_dir:
+                s3_remote_log_io = S3RemoteLogIO(
+                    remote_base="s3://test-airflow-logs/logs",
+                    base_log_folder=temp_dir,
+                    delete_local_copy=False,
+                )
+
+                with conf_vars({("logging", "REMOTE_LOG_CONN_ID"): "aws_s3_conn"}):
+                    fth = FileTaskHandler("")
+                    log_relative_path = fth._render_filename(ti, 1)
+
+                    log_content = "Log line 1 from S3\nLog line 2 from S3\nLog line 3 from S3"
+                    s3_client.put_object(
+                        Bucket="test-airflow-logs",
+                        Key=f"logs/{log_relative_path}",
+                        Body=log_content.encode("utf-8"),
+                    )
+
+                    import airflow.logging_config
+
+                    monkeypatch.setattr(
+                        airflow.logging_config._ActiveLoggingConfig, "remote_task_log", s3_remote_log_io
+                    )
+
+                    sources, logs = fth._read_remote_logs(ti, try_number=1)
+
+                    assert len(sources) > 0, f"Expected sources but got: {sources}"
+                    assert len(logs) > 0, f"Expected logs but got: {logs}"
+                    assert list(logs[0]) == log_content.split("\n")
+                    assert f"s3://test-airflow-logs/logs/{log_relative_path}" in sources[0]
 
 
 @pytest.mark.parametrize("logical_date", ((None), (DEFAULT_DATE)))
@@ -694,7 +943,7 @@ class TestFilenameRendering:
     def test_jinja_id_in_template_for_history(
         self, create_log_template, create_task_instance, logical_date, session
     ):
-        """Test that Jinja template using ti.id works for both TaskInstance and TaskInstanceHistory"""
+        """Test that Jinja template using ti.id works for current and archived attempts."""
         create_log_template("{{ ti.id }}.log")
         ti = create_task_instance(
             dag_id="dag_history_test",
@@ -703,25 +952,15 @@ class TestFilenameRendering:
             logical_date=DEFAULT_DATE,
             catchup=True,
         )
-        TaskInstanceHistory.record_ti(ti, session=session)
+        ti.state = TaskInstanceState.SUCCESS
+        ti.try_number = 1
         session.flush()
-        tih = (
-            session.query(TaskInstanceHistory)
-            .filter_by(
-                dag_id=ti.dag_id,
-                task_id=ti.task_id,
-                run_id=ti.run_id,
-                map_index=ti.map_index,
-                try_number=ti.try_number,
-            )
-            .one()
-        )
+        successor = ti.prepare_db_for_next_try(session)
         fth = FileTaskHandler("")
-        rendered_ti = fth._render_filename(ti, ti.try_number, session=session)
-        rendered_tih = fth._render_filename(tih, ti.try_number, session=session)
-        expected = f"{ti.id}.log"
-        assert rendered_ti == expected
-        assert rendered_tih == expected
+        rendered_current = fth._render_filename(successor, successor.try_number, session=session)
+        rendered_historical = fth._render_filename(ti, ti.try_number, session=session)
+        assert rendered_current == f"{successor.id}.log"
+        assert rendered_historical == f"{ti.id}.log"
 
 
 class TestLogUrl:
@@ -756,6 +995,106 @@ class TestLogUrl:
             "DYNAMIC_PATH.trigger.123.log",
         )
 
+    def test_log_retrieval_trigger_uses_trigger_log_server_port(self, create_task_instance):
+        with conf_vars({("logging", "trigger_log_server_port"): "9001"}):
+            ti = create_task_instance(
+                dag_id="dag_for_testing_filename_rendering",
+                task_id="task_for_testing_filename_rendering",
+                run_type=DagRunType.SCHEDULED,
+                logical_date=DEFAULT_DATE,
+            )
+            ti.hostname = "hostname"
+            trigger = Trigger("", {})
+            job = Job(TriggererJobRunner.job_type)
+            job.id = 123
+            trigger.triggerer_job = job
+            ti.trigger = trigger
+            actual = FileTaskHandler("")._get_log_retrieval_url(ti, "DYNAMIC_PATH", log_type=LogType.TRIGGER)
+            hostname = get_hostname()
+            assert actual == (
+                f"http://{hostname}:9001/log/DYNAMIC_PATH.trigger.123.log",
+                "DYNAMIC_PATH.trigger.123.log",
+            )
+
+    def test_log_retrieval_trigger_falls_back_to_deprecated_config(self, create_task_instance):
+        with conf_vars(
+            {
+                ("logging", "trigger_log_server_port"): None,
+                ("logging", "triggerer_log_server_port"): "9002",
+            }
+        ):
+            ti = create_task_instance(
+                dag_id="dag_for_testing_filename_rendering",
+                task_id="task_for_testing_filename_rendering",
+                run_type=DagRunType.SCHEDULED,
+                logical_date=DEFAULT_DATE,
+            )
+            ti.hostname = "hostname"
+            trigger = Trigger("", {})
+            job = Job(TriggererJobRunner.job_type)
+            job.id = 123
+            trigger.triggerer_job = job
+            ti.trigger = trigger
+            actual = FileTaskHandler("")._get_log_retrieval_url(ti, "DYNAMIC_PATH", log_type=LogType.TRIGGER)
+            hostname = get_hostname()
+            assert actual == (
+                f"http://{hostname}:9002/log/DYNAMIC_PATH.trigger.123.log",
+                "DYNAMIC_PATH.trigger.123.log",
+            )
+
+    def test_log_retrieval_trigger_prefers_new_config_over_deprecated(self, create_task_instance):
+        with conf_vars(
+            {
+                ("logging", "trigger_log_server_port"): "9001",
+                ("logging", "triggerer_log_server_port"): "9002",
+            }
+        ):
+            ti = create_task_instance(
+                dag_id="dag_for_testing_filename_rendering",
+                task_id="task_for_testing_filename_rendering",
+                run_type=DagRunType.SCHEDULED,
+                logical_date=DEFAULT_DATE,
+            )
+            ti.hostname = "hostname"
+            trigger = Trigger("", {})
+            job = Job(TriggererJobRunner.job_type)
+            job.id = 123
+            trigger.triggerer_job = job
+            ti.trigger = trigger
+            actual = FileTaskHandler("")._get_log_retrieval_url(ti, "DYNAMIC_PATH", log_type=LogType.TRIGGER)
+            hostname = get_hostname()
+            assert actual == (
+                f"http://{hostname}:9001/log/DYNAMIC_PATH.trigger.123.log",
+                "DYNAMIC_PATH.trigger.123.log",
+            )
+
+    def test_log_retrieval_trigger_warns_on_deprecated_config(self, create_task_instance):
+        with conf_vars(
+            {
+                ("logging", "trigger_log_server_port"): None,
+                ("logging", "triggerer_log_server_port"): "9002",
+            }
+        ):
+            ti = create_task_instance(
+                dag_id="dag_for_testing_filename_rendering",
+                task_id="task_for_testing_filename_rendering",
+                run_type=DagRunType.SCHEDULED,
+                logical_date=DEFAULT_DATE,
+            )
+            ti.hostname = "hostname"
+            trigger = Trigger("", {})
+            job = Job(TriggererJobRunner.job_type)
+            job.id = 123
+            trigger.triggerer_job = job
+            ti.trigger = trigger
+            with mock.patch("airflow.utils.log.file_task_handler.logger.warning") as mock_logger_warning:
+                FileTaskHandler("")._get_log_retrieval_url(ti, "DYNAMIC_PATH", log_type=LogType.TRIGGER)
+                mock_logger_warning.assert_called_once_with(
+                    "The [logging] %s option is deprecated. Please use [logging] %s instead.",
+                    "triggerer_log_server_port",
+                    "trigger_log_server_port",
+                )
+
 
 log_sample = """[2022-11-16T00:05:54.278-0800] {taskinstance.py:1257} INFO -
 --------------------------------------------------------------------------------
@@ -781,7 +1120,7 @@ AIRFLOW_CTX_DAG_RUN_ID=manual__2022-11-16T08:05:52.324532+00:00
 
 
 @pytest.mark.parametrize(
-    "chunk_size, expected_read_calls",
+    ("chunk_size", "expected_read_calls"),
     [
         (10, 4),
         (20, 3),
@@ -923,7 +1262,7 @@ def test__create_sort_key():
 
 
 @pytest.mark.parametrize(
-    "timestamp, line_num, expected",
+    ("timestamp", "line_num", "expected"),
     [
         pytest.param(
             pendulum.parse("2022-11-16T00:05:54.278000-08:00"),
@@ -950,7 +1289,7 @@ def test__is_sort_key_with_default_timestamp(timestamp, line_num, expected):
 
 
 @pytest.mark.parametrize(
-    "log_stream, expected",
+    ("log_stream", "expected"),
     [
         pytest.param(
             convert_list_to_stream(
@@ -977,6 +1316,20 @@ def test__is_sort_key_with_default_timestamp(timestamp, line_num, expected):
             ),
             True,
             id="chain_log_stream",
+        ),
+        pytest.param(
+            itertools.islice(
+                convert_list_to_stream(
+                    [
+                        "2022-11-16T00:05:54.278000-08:00",
+                        "2022-11-16T00:05:54.457000-08:00",
+                    ]
+                ),
+                1,
+                None,
+            ),
+            True,
+            id="islice_log_stream",
         ),
         pytest.param(
             [
@@ -1052,7 +1405,7 @@ def test__add_log_from_parsed_log_streams_to_heap():
 
 
 @pytest.mark.parametrize(
-    "heap_setup, flush_size, last_log, expected_events",
+    ("heap_setup", "flush_size", "last_log", "expected_events"),
     [
         pytest.param(
             [("msg1", "2023-01-01"), ("msg2", "2023-01-02")],

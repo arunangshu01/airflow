@@ -20,11 +20,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
+from airflow.providers.common.compat.sdk import BaseOperator
 from airflow.providers.segment.hooks.segment import SegmentHook
-from airflow.providers.segment.version_compat import BaseOperator
 
 if TYPE_CHECKING:
-    from airflow.providers.segment.version_compat import Context
+    from airflow.providers.common.compat.sdk import Context
 
 
 class SegmentTrackEventOperator(BaseOperator):
@@ -39,7 +39,7 @@ class SegmentTrackEventOperator(BaseOperator):
         Defaults to False
     """
 
-    template_fields: Sequence[str] = ("user_id", "event", "properties")
+    template_fields: Sequence[str] = ("user_id", "event", "properties", "segment_conn_id")
     ui_color = "#ffd700"
 
     def __init__(

@@ -16,251 +16,253 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import {
-  Flex,
-  IconButton,
-  ButtonGroup,
-  createListCollection,
-  type SelectValueChangeDetails,
-  Popover,
-  Portal,
-  Select,
-} from "@chakra-ui/react";
+import type { Dispatch, RefObject, SetStateAction } from "react";
+
+import { Box, Flex, Popover, Portal, Select, type SelectValueChangeDetails, VStack } from "@chakra-ui/react";
 import { useReactFlow } from "@xyflow/react";
 import { useTranslation } from "react-i18next";
-import { FiChevronDown, FiGrid } from "react-icons/fi";
-import { MdOutlineAccountTree } from "react-icons/md";
+import { FiGrid } from "react-icons/fi";
+import { LuChartGantt } from "react-icons/lu";
+import { MdOutlineAccountTree, MdSettings } from "react-icons/md";
+import type { GroupImperativeHandle } from "react-resizable-panels";
 import { useParams } from "react-router-dom";
 import { useLocalStorage } from "usehooks-ts";
 
+import {
+  IconButton,
+  Switch,
+  Tooltip,
+  type ButtonGroupOption,
+  ButtonGroupToggle,
+} from "src/system-components";
+
 import { DagVersionSelect } from "src/components/DagVersionSelect";
-import { directionOptions, type Direction } from "src/components/Graph/useGraphLayout";
-import { Button } from "src/components/ui";
+import { DirectionDropdown } from "src/components/Graph/DirectionDropdown";
+import { GraphTaskFilters } from "src/components/GraphTaskFilters";
+
+import type { DagView } from "src/constants/dagView";
+import { SHOW_ALL_DEPENDENCIES_KEY } from "src/constants/localStorage";
+import type { VersionIndicatorOptions } from "src/constants/showVersionIndicatorOptions";
+import { SHORTCUTS } from "src/context/keyboardShortcuts";
+import { useShortcut } from "src/hooks/useShortcut";
 
 import { DagRunSelect } from "./DagRunSelect";
+import { RunTypeLegend } from "./Grid/RunTypeLegend";
+import { GridFilters } from "./GridFilters";
+import { TaskStreamFilter } from "./TaskStreamFilter";
 import { ToggleGroups } from "./ToggleGroups";
+import { VersionIndicatorSelect } from "./VersionIndicatorSelect";
+import { getWidthBasedConfig } from "./runLimitConfig";
 
 type Props = {
-  readonly dagView: string;
+  readonly containerWidth: number;
+  readonly dagView: DagView;
   readonly limit: number;
-  readonly panelGroupRef: React.RefObject<{ setLayout?: (layout: Array<number>) => void } & HTMLDivElement>;
-  readonly setDagView: (x: "graph" | "grid") => void;
-  readonly setLimit: React.Dispatch<React.SetStateAction<number>>;
+  readonly panelGroupRef: RefObject<GroupImperativeHandle | null>;
+  readonly setDagView: (value: DagView) => void;
+  readonly setLimit: (value: number) => void;
+  readonly setShowVersionIndicatorMode: Dispatch<SetStateAction<VersionIndicatorOptions>>;
+  readonly showVersionIndicatorMode: VersionIndicatorOptions;
 };
 
-const getOptions = (translate: (key: string) => string) =>
-  createListCollection({
-    items: [
-      { label: translate("dag:panel.dependencies.options.onlyTasks"), value: "tasks" },
-      { label: translate("dag:panel.dependencies.options.externalConditions"), value: "immediate" },
-      { label: translate("dag:panel.dependencies.options.allDagDependencies"), value: "all" },
-    ],
-  });
+/**
+ * The options popover's trigger. Tooltip and popover each need their own element: both set an `id` on
+ * whatever they wrap and zag resolves a trigger by id, so sharing one element leaves the loser unable
+ * to find its anchor and positioning at the viewport origin.
+ */
+const OptionsTrigger = ({ label }: { readonly label: string }) => (
+  <Tooltip content={label} portalled>
+    <Box display="flex">
+      <Popover.Trigger asChild>
+        <IconButton aria-label={label} bg="bg" variant="outline">
+          <MdSettings />
+        </IconButton>
+      </Popover.Trigger>
+    </Box>
+  </Tooltip>
+);
 
-const displayRunOptions = createListCollection({
-  items: [
-    { label: "5", value: "5" },
-    { label: "10", value: "10" },
-    { label: "25", value: "25" },
-    { label: "50", value: "50" },
-    { label: "100", value: "100" },
-    { label: "365", value: "365" },
-  ],
-});
-
-const deps = ["all", "immediate", "tasks"];
-
-type Dependency = (typeof deps)[number];
-
-export const PanelButtons = ({ dagView, limit, panelGroupRef, setDagView, setLimit }: Props) => {
-  const { t: translate } = useTranslation(["components", "dag"]);
-  const { dagId = "" } = useParams();
+export const PanelButtons = ({
+  containerWidth,
+  dagView,
+  limit,
+  panelGroupRef,
+  setDagView,
+  setLimit,
+  setShowVersionIndicatorMode,
+  showVersionIndicatorMode,
+}: Props) => {
+  const { t: translate } = useTranslation(["common", "components", "dag"]);
+  const { dagId = "", runId } = useParams();
   const { fitView } = useReactFlow();
-  const [dependencies, setDependencies, removeDependencies] = useLocalStorage<Dependency>(
-    `dependencies-${dagId}`,
-    "tasks",
+  const shouldShowToggleButtons = Boolean(runId);
+  const [showAllDependencies, setShowAllDependencies] = useLocalStorage<boolean>(
+    SHOW_ALL_DEPENDENCIES_KEY,
+    false,
   );
-  const [direction, setDirection] = useLocalStorage<Direction>(`direction-${dagId}`, "RIGHT");
   const handleLimitChange = (event: SelectValueChangeDetails<{ label: string; value: Array<string> }>) => {
     const runLimit = Number(event.value[0]);
 
     setLimit(runLimit);
   };
 
-  const handleDepsChange = (event: SelectValueChangeDetails<{ label: string; value: Array<string> }>) => {
-    if (event.value[0] === undefined || event.value[0] === "tasks" || !deps.includes(event.value[0])) {
-      removeDependencies();
-    } else {
-      setDependencies(event.value[0]);
-    }
-  };
+  const enableResponsiveOptions = dagView === "gantt";
 
-  const handleDirectionUpdate = (
-    event: SelectValueChangeDetails<{ label: string; value: Array<string> }>,
-  ) => {
-    if (event.value[0] !== undefined) {
-      setDirection(event.value[0] as Direction);
-    }
-  };
+  const { displayRunOptions } = getWidthBasedConfig(containerWidth, enableResponsiveOptions);
 
   const handleFocus = (view: string) => {
     if (panelGroupRef.current) {
-      const panelGroup = panelGroupRef.current;
+      const newLayout =
+        view === "graph"
+          ? { "details-panel": 30, "main-panel": 70 }
+          : { "details-panel": 70, "main-panel": 30 };
 
-      if (typeof panelGroup.setLayout === "function") {
-        const newLayout = view === "graph" ? [70, 30] : [30, 70];
-
-        panelGroup.setLayout(newLayout);
-        // Used setTimeout to ensure DOM has been updated
-        setTimeout(() => {
-          void fitView();
-        }, 1);
-      }
+      panelGroupRef.current.setLayout(newLayout);
+      // Used setTimeout to ensure DOM has been updated
+      setTimeout(() => {
+        void fitView();
+      }, 1);
     }
   };
 
+  const dagViewOptions: Array<ButtonGroupOption<DagView>> = [
+    {
+      dataTestId: "grid-view-button",
+      label: <FiGrid />,
+      title: translate("dag:panel.buttons.showGridShortcut"),
+      value: "grid",
+    },
+    ...(shouldShowToggleButtons
+      ? [
+          {
+            label: <LuChartGantt />,
+            title: translate("dag:panel.buttons.showGantt"),
+            value: "gantt" as const,
+          },
+        ]
+      : []),
+    {
+      label: <MdOutlineAccountTree />,
+      title: translate("dag:panel.buttons.showGraphShortcut"),
+      value: "graph",
+    },
+  ];
+
+  const handleDagViewChange = (view: DagView) => {
+    if (view === dagView) {
+      handleFocus(view);
+    } else {
+      setDagView(view);
+    }
+  };
+
+  useShortcut({
+    ...SHORTCUTS.dagView.toggleGraphGrid,
+    callback: () => {
+      const newView = dagView === "graph" ? "grid" : "graph";
+
+      setDagView(newView);
+      handleFocus(newView);
+    },
+    dependencies: [dagView],
+    options: { preventDefault: true },
+  });
+
   return (
-    <Flex justifyContent="space-between" position="absolute" top={1} width="100%" zIndex={1}>
-      <ButtonGroup attached size="sm" variant="outline">
-        <IconButton
-          aria-label={translate("dag:panel.buttons.showGrid")}
-          colorPalette="blue"
-          onClick={() => {
-            setDagView("grid");
-            if (dagView === "grid") {
-              handleFocus("grid");
-            }
-          }}
-          title={translate("dag:panel.buttons.showGrid")}
-          variant={dagView === "grid" ? "solid" : "outline"}
-        >
-          <FiGrid />
-        </IconButton>
-        <IconButton
-          aria-label={translate("dag:panel.buttons.showGraph")}
-          colorPalette="blue"
-          onClick={() => {
-            setDagView("graph");
-            if (dagView === "graph") {
-              handleFocus("graph");
-            }
-          }}
-          title={translate("dag:panel.buttons.showGraph")}
-          variant={dagView === "graph" ? "solid" : "outline"}
-        >
-          <MdOutlineAccountTree />
-        </IconButton>
-      </ButtonGroup>
-      <Flex gap={1} mr={3}>
-        <ToggleGroups />
-        {/* eslint-disable-next-line jsx-a11y/no-autofocus */}
-        <Popover.Root autoFocus={false} positioning={{ placement: "bottom-end" }}>
-          <Popover.Trigger asChild>
-            <Button size="sm" variant="outline">
-              {translate("dag:panel.buttons.options")}
-              <FiChevronDown size="0.5rem" />
-            </Button>
-          </Popover.Trigger>
-          <Portal>
-            <Popover.Positioner>
-              <Popover.Content>
-                <Popover.Arrow />
-                <Popover.Body p={2}>
-                  {dagView === "graph" ? (
-                    <>
-                      <DagVersionSelect />
-                      <DagRunSelect limit={limit} />
-                      <Select.Root
-                        // @ts-expect-error The expected option type is incorrect
-                        collection={getOptions(translate)}
-                        data-testid="dependencies"
-                        onValueChange={handleDepsChange}
-                        size="sm"
-                        value={[dependencies]}
-                      >
-                        <Select.Label fontSize="xs">{translate("dag:panel.dependencies.label")}</Select.Label>
-                        <Select.Control>
-                          <Select.Trigger>
-                            <Select.ValueText placeholder={translate("dag:panel.dependencies.label")} />
-                          </Select.Trigger>
-                          <Select.IndicatorGroup>
-                            <Select.Indicator />
-                          </Select.IndicatorGroup>
-                        </Select.Control>
-                        <Select.Positioner>
-                          <Select.Content>
-                            {getOptions(translate).items.map((option) => (
-                              <Select.Item item={option} key={option.value}>
-                                {option.label}
-                              </Select.Item>
-                            ))}
-                          </Select.Content>
-                        </Select.Positioner>
-                      </Select.Root>
-                      <Select.Root
-                        // @ts-expect-error The expected option type is incorrect
-                        collection={directionOptions(translate)}
-                        onValueChange={handleDirectionUpdate}
-                        size="sm"
-                        value={[direction]}
-                      >
-                        <Select.Label fontSize="xs">
-                          {translate("dag:panel.graphDirection.label")}
-                        </Select.Label>
-                        <Select.Control>
-                          <Select.Trigger>
-                            <Select.ValueText />
-                          </Select.Trigger>
-                          <Select.IndicatorGroup>
-                            <Select.Indicator />
-                          </Select.IndicatorGroup>
-                        </Select.Control>
-                        <Select.Positioner>
-                          <Select.Content>
-                            {directionOptions(translate).items.map((option) => (
-                              <Select.Item item={option} key={option.value}>
-                                {option.label}
-                              </Select.Item>
-                            ))}
-                          </Select.Content>
-                        </Select.Positioner>
-                      </Select.Root>
-                    </>
-                  ) : (
-                    <Select.Root
-                      // @ts-expect-error The expected option type is incorrect
-                      collection={displayRunOptions}
-                      data-testid="display-dag-run-options"
-                      onValueChange={handleLimitChange}
-                      size="sm"
-                      value={[limit.toString()]}
-                    >
-                      <Select.Label>{translate("dag:panel.dagRuns.label")}</Select.Label>
-                      <Select.Control>
-                        <Select.Trigger>
-                          <Select.ValueText />
-                        </Select.Trigger>
-                        <Select.IndicatorGroup>
-                          <Select.Indicator />
-                        </Select.IndicatorGroup>
-                      </Select.Control>
-                      <Select.Positioner>
-                        <Select.Content>
-                          {displayRunOptions.items.map((option) => (
-                            <Select.Item item={option} key={option.value}>
-                              {option.label}
-                            </Select.Item>
-                          ))}
-                        </Select.Content>
-                      </Select.Positioner>
-                    </Select.Root>
-                  )}
-                </Popover.Body>
-              </Popover.Content>
-            </Popover.Positioner>
-          </Portal>
-        </Popover.Root>
+    <Box position="relative" width="100%" zIndex={1}>
+      <Flex justifyContent="space-between">
+        <ButtonGroupToggle
+          bg="bg"
+          borderRadius="md"
+          isIcon
+          onChange={handleDagViewChange}
+          options={dagViewOptions}
+          value={dagView}
+        />
+        <Flex alignItems="center" gap={1} justifyContent="space-between">
+          {dagView !== "graph" && <RunTypeLegend />}
+          <ToggleGroups bg="bg" borderRadius="md" />
+          {dagView === "graph" && <GraphTaskFilters />}
+          <TaskStreamFilter />
+          {/* eslint-disable-next-line jsx-a11y/no-autofocus */}
+          <Popover.Root autoFocus={false} positioning={{ placement: "bottom-end" }}>
+            <OptionsTrigger label={translate("dag:panel.buttons.options")} />
+            <Portal>
+              <Popover.Positioner>
+                <Popover.Content>
+                  <Popover.Body
+                    display="flex"
+                    flexDirection="column"
+                    gap={4}
+                    maxH="70vh"
+                    overflowY="auto"
+                    p={2}
+                  >
+                    {dagView === "graph" ? (
+                      <>
+                        <DagVersionSelect />
+                        <DagRunSelect limit={limit} />
+
+                        <Switch
+                          checked={showAllDependencies}
+                          data-testid="show-all-dependencies"
+                          onCheckedChange={(details) => setShowAllDependencies(details.checked)}
+                        >
+                          {translate("dag:panel.dependencies.allDagDependencies")}
+                        </Switch>
+
+                        <DirectionDropdown graphId={dagId} />
+                      </>
+                    ) : (
+                      <>
+                        <Select.Root
+                          // @ts-expect-error The expected option type is incorrect
+                          collection={displayRunOptions}
+                          data-testid="display-dag-run-options"
+                          onValueChange={handleLimitChange}
+                          size="sm"
+                          value={[limit.toString()]}
+                        >
+                          <Select.Label>{translate("dag:panel.dagRuns.label")}</Select.Label>
+                          <Select.Control>
+                            <Select.Trigger>
+                              <Select.ValueText />
+                            </Select.Trigger>
+                            <Select.IndicatorGroup>
+                              <Select.Indicator />
+                            </Select.IndicatorGroup>
+                          </Select.Control>
+                          <Select.Positioner>
+                            <Select.Content>
+                              {displayRunOptions.items.map((option) => (
+                                <Select.Item item={option} key={option.value}>
+                                  {option.label}
+                                </Select.Item>
+                              ))}
+                            </Select.Content>
+                          </Select.Positioner>
+                        </Select.Root>
+                        <VStack alignItems="flex-start" px={1}>
+                          <VersionIndicatorSelect
+                            onChange={setShowVersionIndicatorMode}
+                            value={showVersionIndicatorMode}
+                          />
+                        </VStack>
+                      </>
+                    )}
+                  </Popover.Body>
+                </Popover.Content>
+              </Popover.Positioner>
+            </Portal>
+          </Popover.Root>
+        </Flex>
       </Flex>
-    </Flex>
+
+      {dagView !== "graph" && (
+        <Flex justifyContent="space-between" mt={2}>
+          <GridFilters showGanttDateFilters={dagView === "gantt"} />
+        </Flex>
+      )}
+    </Box>
   );
 };

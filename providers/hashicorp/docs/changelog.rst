@@ -27,6 +27,282 @@
 Changelog
 ---------
 
+.. warning::
+  In multi-team mode with ``use_team_secrets_path`` enabled (the default), a connection or variable
+  looked up with no team is no longer resolved when its id contains ``/`` below the mount point. Such an
+  id resolves under the same base path that team-scoped secrets are stored under, so it could name a
+  team's secret. Store secrets used outside any team under ids without ``/``, or set
+  ``use_team_secrets_path=False`` if the deployment does not use team-scoped Vault paths.
+
+4.8.4
+.....
+
+Misc
+~~~~
+
+* ``Bump optional boto3 requirement to 1.42.93 (#73822)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+
+4.8.3
+.....
+
+Bug Fixes
+~~~~~~~~~
+
+* ``Refuse nested secret ids looked up with no team in multi-team mode (#73789)``
+
+Misc
+~~~~
+
+* ``Drop support for Python 3.10 (#74157)``
+
+Doc-only
+~~~~~~~~
+
+* ``Update provider READMEs for the Python 3.11 baseline (#74158)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+   * ``[main] Upgrade important CI environment (#73629)``
+
+4.8.2
+.....
+
+Misc
+~~~~
+
+* ``Bump the minimum apache-airflow-providers-common-compat version to 1.12.0 (#72503)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+   * ``Revert "[main] Upgrade important CI environment (#73308)" (#73621)``
+   * ``[main] Upgrade important CI environment (#73308)``
+
+4.8.1
+.....
+
+Bug Fixes
+~~~~~~~~~
+
+* ``Halve external vault API lookup requests per airflow secret lookup (#71701)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+   * ``Adopt flit 4 as the provider distribution build backend (#71186)``
+
+
+4.8.0
+.....
+
+.. note::
+    ``VaultBackend`` no longer falls back to the team-agnostic ``{base_path}/{key}`` path when a
+    team-scoped lookup misses, so a task in one team can no longer resolve another team's or the
+    shared secret. Multi-team deployments that kept shared secrets at ``{base_path}/{key}`` must
+    store them under each team's path, or list the shared path explicitly now that
+    ``connections_path``/``variables_path``/``config_path`` accept a list of paths tried in order.
+    The deprecated ``global_secrets_path`` is now appended as a standalone base path, so it
+    resolves ``{global_secrets_path}/{key}`` rather than ``{base_path}/{global_secrets_path}/{key}``.
+
+Features
+~~~~~~~~
+
+* ``Support multiple paths fallback in VaultBackend (#70006)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+
+4.7.2
+.....
+
+Bug Fixes
+~~~~~~~~~
+
+* ``Fix 'VaultBackend.get_connection()' breaking 'PythonVirtualenvOperator' in Airflow 3 (#68305)``
+
+Doc-only
+~~~~~~~~
+
+* ``Document each provider's optional extras in its docs index (#69478)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+   * ``Fix inconsistency between generated provider docs and pyproject.toml (#68991)``
+
+
+4.7.1
+.....
+
+Bug Fixes
+~~~~~~~~~
+
+* ``Fix Vault GCP auth for metadata credentials (#68069)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+
+4.7.0
+.....
+
+Features
+~~~~~~~~
+
+* ``[Hashicorp] Enable ADC for Vault GCP authentication (#53801)``
+
+Misc
+~~~~
+
+* ``Add explicit [tool.flit.sdist] sections to flit-based pyproject.tomls (#65861)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+   * ``Providers wave 2026-04-21 (#65614)``
+   * ``Providers wave 2026-04-21``
+
+
+4.6.0
+.....
+
+Features
+~~~~~~~~
+
+* ``Add multi team secret support to VaultBackend (#65493)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+
+4.5.2
+.....
+
+Misc
+~~~~
+
+* ``Load hook metadata from YAML without importing Hook class (#63826)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+
+4.5.1
+.....
+
+Bug Fixes
+~~~~~~~~~
+
+* ``Fix string handling for use_tls in VaultHook (#62641)``
+
+Misc
+~~~~
+
+* ``Add Python 3.14 Support (#63520)``
+* ``Refactor VaultBackend to centralize secret path resolution and fetching logic (#62643)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+   * ``Add *.iml to .gitignore in all distributions (#63636)``
+   * ``Add test coverage for untested VaultBackend path branches (#62694)``
+   * ``Prepare providers release 2026-03-09 (#63198)``
+   * ``Prepare documentation for next release of providers (2026-02-24) (#62495)``
+   * ``Add 'lifecycle' field to provider.yaml schema and all providers per AIP-95 (#62190)``
+   * ``Add missing conn-fields for providers migrated to yaml (#62116)``
+   * ``Migrate connection UI metadata to YAML for some providers (#62011)``
+
+4.5.0
+.....
+
+Features
+~~~~~~~~
+
+* ``Add JWT/OIDC authentication support to Hashicorp Vault provider (#61439)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+
+4.4.3
+.....
+
+Misc
+~~~~
+
+* ``Improve explicit secrets path error messages (#59224)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+
+4.4.2
+.....
+
+Misc
+~~~~
+
+* ``New year means updated Copyright notices (#60344)``
+* ``Check team boundaries in connections (#59476)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+
+4.4.1
+.....
+
+Misc
+~~~~
+
+* ``Check team boundaries in variables (#58905)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+
+4.4.0
+.....
+
+.. note::
+    This release of provider is only available for Airflow 2.11+ as explained in the
+    Apache Airflow providers support policy <https://github.com/apache/airflow/blob/main/PROVIDERS.rst#minimum-supported-version-of-airflow-for-community-managed-providers>_.
+
+Misc
+~~~~
+
+* ``Bump minimum Airflow version in providers to Airflow 2.11.0 (#58612)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+   * ``Updates to release process of providers (#58316)``
+
+4.3.4
+.....
+
+Misc
+~~~~
+
+* ``Convert all airflow distributions to be compliant with ASF requirements (#58138)``
+* ``Synchronize boto3 and sqlalchemy dependency lower-binds (#57385)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+   * ``Delete all unnecessary LICENSE Files (#58191)``
+   * ``Enable PT006 rule to hashicorp Provider test (#57916)``
+
+4.3.3
+.....
+
+Misc
+~~~~
+
+* ``Migrate hashicorp provider to common.compat (#57015)``
+
+Doc-only
+~~~~~~~~
+
+* ``Remove placeholder Release Date in changelog and index files (#56056)``
+
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
+   * ``Prepare release for Sep 2025 2nd wave of providers (#55688)``
+   * ``Prepare release for Sep 2025 1st wave of providers (#55203)``
+   * ``Fix Airflow 2 reference in README/index of providers (#55240)``
+   * ``Make term Dag consistent in providers docs (#55101)``
+   * ``Switch pre-commit to prek (#54258)``
+
 4.3.2
 .....
 
@@ -416,7 +692,8 @@ Bug Fixes
 
 * ``Fix empty paths in Vault secrets backend (#29908)``
 
-.. Review and move the new changes to one of the sections above:
+.. Below changes are excluded from the changelog. Move them to
+   appropriate section above if needed. Do not delete the lines(!):
    * ``Prepare docs for 03/2023 wave of Providers (#29878)``
 
 3.2.0

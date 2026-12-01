@@ -34,7 +34,7 @@
     :maxdepth: 1
     :caption: Guides
 
-    TrinoTransferOperator types <gcs_to_trino>
+    TrinoTransferOperator types <transfer/gcs_to_trino>
     Operators <operators>
     Connection types <connections>
 
@@ -57,7 +57,7 @@
     :maxdepth: 1
     :caption: Resources
 
-    Example DAGs <https://github.com/apache/airflow/tree/providers-trino/|version|/providers/trino/tests/system/trino>
+    Example Dags <https://github.com/apache/airflow/tree/providers-trino/|version|/providers/trino/tests/system/trino>
     PyPI Repository <https://pypi.org/project/apache-airflow-providers-trino/>
     Installing from sources <installing-providers-from-sources>
 
@@ -78,9 +78,7 @@ apache-airflow-providers-trino package
 `Trino <https://trino.io/>`__
 
 
-Release: 6.3.3
-
-Release Date: ``|PypiReleaseDate|``
+Release: 7.0.0
 
 Provider package
 ----------------
@@ -91,27 +89,29 @@ All classes for this package are included in the ``airflow.providers.trino`` pyt
 Installation
 ------------
 
-You can install this package on top of an existing Airflow 2 installation via
+You can install this package on top of an existing Airflow installation via
 ``pip install apache-airflow-providers-trino``.
 For the minimum Airflow version supported, see ``Requirements`` below.
 
 Requirements
 ------------
 
-The minimum Apache Airflow version supported by this provider distribution is ``2.10.0``.
+The minimum Apache Airflow version supported by this provider distribution is ``2.11.0``.
 
-=======================================  =====================================
-PIP package                              Version required
-=======================================  =====================================
-``apache-airflow``                       ``>=2.10.0``
-``apache-airflow-providers-common-sql``  ``>=1.20.0``
-``pandas``                               ``>=2.1.2; python_version < "3.13"``
-``pandas``                               ``>=2.2.3; python_version >= "3.13"``
-``trino``                                ``>=0.319.0``
-=======================================  =====================================
+==========================================  =================================================================
+PIP package                                 Version required
+==========================================  =================================================================
+``apache-airflow``                          ``>=2.11.0``
+``apache-airflow-providers-common-compat``  ``>=1.12.0``
+``apache-airflow-providers-common-sql``     ``>=1.32.0``
+``pandas``                                  ``>=2.1.2; python_version < "3.13"``
+``pandas``                                  ``>=2.2.3; python_version >= "3.13" and python_version < "3.14"``
+``pandas``                                  ``>=2.3.3; python_version >= "3.14"``
+``trino``                                   ``>=0.319.0``
+==========================================  =================================================================
 
-Cross provider package dependencies
------------------------------------
+Optional cross provider package dependencies
+--------------------------------------------
 
 Those are dependencies that might be needed in order to use all the features of the package.
 You need to install the specified provider distributions in order to use them.
@@ -120,16 +120,33 @@ You can install such cross-provider dependencies when installing from PyPI. For 
 
 .. code-block:: bash
 
-    pip install apache-airflow-providers-trino[common.sql]
+    pip install apache-airflow-providers-trino[google]
 
 
 ==============================================================================================================  ===============
 Dependent package                                                                                               Extra
 ==============================================================================================================  ===============
-`apache-airflow-providers-common-sql <https://airflow.apache.org/docs/apache-airflow-providers-common-sql>`_    ``common.sql``
 `apache-airflow-providers-google <https://airflow.apache.org/docs/apache-airflow-providers-google>`_            ``google``
 `apache-airflow-providers-openlineage <https://airflow.apache.org/docs/apache-airflow-providers-openlineage>`_  ``openlineage``
 ==============================================================================================================  ===============
+
+Optional dependencies
+---------------------
+
+These extras install optional third-party libraries that enable additional features of the provider.
+Install them when installing from PyPI. For example:
+
+.. code-block:: bash
+
+    pip install apache-airflow-providers-trino[google]
+
+
+===============  ========================================
+Extra            Dependencies
+===============  ========================================
+``google``       ``apache-airflow-providers-google``
+``openlineage``  ``apache-airflow-providers-openlineage``
+===============  ========================================
 
 Downloading official packages
 -----------------------------
@@ -137,5 +154,5 @@ Downloading official packages
 You can download officially released packages and verify their checksums and signatures from the
 `Official Apache Download site <https://downloads.apache.org/airflow/providers/>`_
 
-* `The apache-airflow-providers-trino 6.3.3 sdist package <https://downloads.apache.org/airflow/providers/apache_airflow_providers_trino-6.3.3.tar.gz>`_ (`asc <https://downloads.apache.org/airflow/providers/apache_airflow_providers_trino-6.3.3.tar.gz.asc>`__, `sha512 <https://downloads.apache.org/airflow/providers/apache_airflow_providers_trino-6.3.3.tar.gz.sha512>`__)
-* `The apache-airflow-providers-trino 6.3.3 wheel package <https://downloads.apache.org/airflow/providers/apache_airflow_providers_trino-6.3.3-py3-none-any.whl>`_ (`asc <https://downloads.apache.org/airflow/providers/apache_airflow_providers_trino-6.3.3-py3-none-any.whl.asc>`__, `sha512 <https://downloads.apache.org/airflow/providers/apache_airflow_providers_trino-6.3.3-py3-none-any.whl.sha512>`__)
+* `The apache-airflow-providers-trino 7.0.0 sdist package <https://downloads.apache.org/airflow/providers/apache_airflow_providers_trino-7.0.0.tar.gz>`_ (`asc <https://downloads.apache.org/airflow/providers/apache_airflow_providers_trino-7.0.0.tar.gz.asc>`__, `sha512 <https://downloads.apache.org/airflow/providers/apache_airflow_providers_trino-7.0.0.tar.gz.sha512>`__)
+* `The apache-airflow-providers-trino 7.0.0 wheel package <https://downloads.apache.org/airflow/providers/apache_airflow_providers_trino-7.0.0-py3-none-any.whl>`_ (`asc <https://downloads.apache.org/airflow/providers/apache_airflow_providers_trino-7.0.0-py3-none-any.whl.asc>`__, `sha512 <https://downloads.apache.org/airflow/providers/apache_airflow_providers_trino-7.0.0-py3-none-any.whl.sha512>`__)

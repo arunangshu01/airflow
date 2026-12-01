@@ -142,20 +142,20 @@ which is running the Airflow scheduler process (and thus, the |executorName|
 executor.) Apache Airflow images with specific python versions can be
 downloaded from the Dockerhub registry, and filtering tags by the
 `python
-version <https://hub.docker.com/r/apache/airflow/tags?page=1&name=3.10>`__.
-For example, the tag ``latest-python3.10`` specifies that the image will
-have python 3.10 installed.
+version <https://hub.docker.com/r/apache/airflow/tags?page=1&name=3.11>`__.
+For example, the tag ``latest-python3.11`` specifies that the image will
+have python 3.11 installed.
 
 .. END BASE_IMAGE
 
 .. BEGIN LOADING_DAGS_OVERVIEW
 
-Loading DAGs
+Loading Dags
 ~~~~~~~~~~~~
 
-There are many ways to load DAGs on a container used by |executorName|. This Dockerfile
+There are many ways to load Dags on a container used by |executorName|. This Dockerfile
 is preconfigured with two possible ways: copying from a local folder, or
-downloading from an S3 bucket. Other methods of loading DAGs are
+downloading from an S3 bucket. Other methods of loading Dags are
 possible as well.
 
 .. END LOADING_DAGS_OVERVIEW
@@ -165,11 +165,11 @@ possible as well.
 From S3 Bucket
 ^^^^^^^^^^^^^^
 
-To load DAGs from an S3 bucket, uncomment the entrypoint line in the
-Dockerfile to synchronize the DAGs from the specified S3 bucket to the
+To load Dags from an S3 bucket, uncomment the entrypoint line in the
+Dockerfile to synchronize the Dags from the specified S3 bucket to the
 ``/opt/airflow/dags`` directory inside the container. You can optionally
 provide ``container_dag_path`` as a build argument if you want to store
-the DAGs in a directory other than ``/opt/airflow/dags``.
+the Dags in a directory other than ``/opt/airflow/dags``.
 
 Add ``--build-arg s3_uri=YOUR_S3_URI`` in the docker build command.
 Replace ``YOUR_S3_URI`` with the URI of your S3 bucket. Make sure you
@@ -194,10 +194,10 @@ build arguments.
 From Local Folder
 ^^^^^^^^^^^^^^^^^
 
-To load DAGs from a local folder, place your DAG files in a folder
+To load Dags from a local folder, place your Dag files in a folder
 within the docker build context on your host machine, and provide the
 location of the folder using the ``host_dag_path`` build argument. By
-default, the DAGs will be copied to ``/opt/airflow/dags``, but this can
+default, the Dags will be copied to ``/opt/airflow/dags``, but this can
 be changed by passing the ``container_dag_path`` build-time argument
 during the Docker build process:
 
@@ -205,7 +205,7 @@ during the Docker build process:
 
    docker build -t my-airflow-image --build-arg host_dag_path=./dags_on_host --build-arg container_dag_path=/path/on/container .
 
-If choosing to load DAGs onto a different path than
+If choosing to load Dags onto a different path than
 ``/opt/airflow/dags``, then the new path will need to be updated in the
 Airflow config.
 
@@ -244,11 +244,11 @@ Configuring Remote Logging
 
 There are many ways to configure remote logging and several supported
 destinations. A general overview of Airflow Task logging can be found
-`here <https://airflow.apache.org/docs/apache-airflow/stable/administration-and-deployment/logging-monitoring/logging-tasks.html>`__.
+:doc:`here <apache-airflow:administration-and-deployment/logging-monitoring/logging-tasks>`.
 Instructions for configuring S3 remote logging can be found
-`here <https://airflow.apache.org/docs/apache-airflow-providers-amazon/stable/logging/s3-task-handler.html>`__
+:doc:`here </logging/s3-task-handler>`
 and Cloudwatch remote logging
-`here <https://airflow.apache.org/docs/apache-airflow-providers-amazon/stable/logging/cloud-watch-task-handlers.html>`__.
+:doc:`here </logging/cloud-watch-task-handlers>`.
 Some important things to point out for remote logging in the context of
 the |executorName| executor:
 .. END LOGGING
@@ -312,6 +312,21 @@ You will be prompted to enter the password if the connection is successful.
 .. END DATABASE_CONNECTION
 
 
+.. BEGIN SQL_ALCHEMY_CONN
+
+.. code-block:: bash
+
+   postgresql+psycopg2://<username>:<password>@<endpoint>/<database_name>
+
+.. note::
+   ``psycopg2`` works on every Airflow version these executors support. From Airflow 3.2.0 you may use
+   ``postgresql+psycopg://`` instead, provided ``psycopg`` (v3) is installed. Airflow before 3.2.0 does not
+   guarantee SQLAlchemy 2.0 (2.11 and 3.0.x pin ``<2.0``), and SQLAlchemy 1.4 has no
+   ``postgresql+psycopg`` dialect — Airflow fails to start with ``sqlalchemy.exc.NoSuchModuleError``.
+
+.. END SQL_ALCHEMY_CONN
+
+
 .. BEGIN ECR_STEPS
 
 Create an ECR Repository
@@ -348,3 +363,16 @@ The Airflow DB needs to be initialized before it can be used and a user needs to
    airflow users create --username admin --password admin --firstname <your first name> --lastname <your last name> --email <your email> --role Admin
 
 .. END INIT_DB
+
+.. BEGIN TASK_INSTANCE_IDENTITY
+
+Task-instance identity
+----------------------
+
+On Airflow versions with UUID executor-key support, ECS, Batch and Lambda retain the submitted
+attempt's UUID through dispatch, adoption and completion. On older supported Airflow versions
+they retain coordinate keys. This does not raise the provider's minimum Airflow version.
+Existing remote work is adopted using its persisted external identifier; Lambda also
+accepts the older serialized coordinate transport when it matches the adopted attempt.
+
+.. END TASK_INSTANCE_IDENTITY

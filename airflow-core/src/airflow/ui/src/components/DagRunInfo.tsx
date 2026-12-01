@@ -20,10 +20,13 @@ import { VStack, Text, Box } from "@chakra-ui/react";
 import { useTranslation } from "react-i18next";
 
 import type { DAGRunResponse } from "openapi/requests/types.gen";
+
+import { Tooltip } from "src/system-components";
+
 import { StateBadge } from "src/components/StateBadge";
 import Time from "src/components/Time";
-import { Tooltip } from "src/components/ui";
-import { getDuration } from "src/utils";
+
+import { useDurationFormat } from "src/utils";
 
 type Props = {
   readonly endDate?: string | null;
@@ -34,43 +37,50 @@ type Props = {
 };
 
 const DagRunInfo = ({ endDate, logicalDate, runAfter, startDate, state }: Props) => {
-  const { t: translate } = useTranslation("common");
+  const { t: translate } = useTranslation();
+  const { formatElapsed, formatRelative } = useDurationFormat();
 
   return (
     <Tooltip
       content={
         <VStack align="left" gap={0}>
-          {state === undefined ? undefined : (
+          {state === undefined ? (
             <Text>
-              {translate("state")}: {state}
+              {translate("dagDetails.nextRun")}: {formatRelative(runAfter)}
             </Text>
+          ) : (
+            <>
+              <Text>
+                {translate("state")}: {translate(`common:states.${state}`)}
+              </Text>
+              {Boolean(logicalDate) && (
+                <Text>
+                  {translate("logicalDate")}: <Time datetime={logicalDate} />
+                </Text>
+              )}
+              {Boolean(startDate) && (
+                <Text>
+                  {translate("startDate")}: <Time datetime={startDate} />
+                </Text>
+              )}
+              {Boolean(endDate) && (
+                <Text>
+                  {translate("endDate")}: <Time datetime={endDate} />
+                </Text>
+              )}
+              {Boolean(startDate) && (
+                <Text>
+                  {translate("duration")}: {formatElapsed(startDate, endDate)}
+                </Text>
+              )}
+            </>
           )}
-          {Boolean(logicalDate) ? (
-            <Text>
-              {translate("logicalDate")}: <Time datetime={logicalDate} />
-            </Text>
-          ) : undefined}
-          {Boolean(startDate) ? (
-            <Text>
-              {translate("startDate")}: <Time datetime={startDate} />
-            </Text>
-          ) : undefined}
-          {Boolean(endDate) ? (
-            <Text>
-              {translate("endDate")}: <Time datetime={endDate} />
-            </Text>
-          ) : undefined}
-          {Boolean(startDate) ? (
-            <Text>
-              {translate("duration")}: {getDuration(startDate, endDate)}
-            </Text>
-          ) : undefined}
         </VStack>
       }
     >
       <Box>
         <Time datetime={runAfter} mr={2} showTooltip={false} />
-        {state === undefined ? undefined : <StateBadge state={state} />}
+        {state !== undefined && <StateBadge aria-label={state} data-testid="state-badge" state={state} />}
       </Box>
     </Tooltip>
   );

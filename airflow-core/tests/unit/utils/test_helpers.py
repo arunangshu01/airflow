@@ -23,9 +23,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from airflow._shared.timezones import timezone
-from airflow.exceptions import AirflowException
 from airflow.jobs.base_job_runner import BaseJobRunner
+from airflow.serialization.definitions.notset import NOTSET
 from airflow.utils import helpers
 from airflow.utils.helpers import (
     at_most_one,
@@ -35,12 +34,13 @@ from airflow.utils.helpers import (
     prune_dict,
     validate_key,
 )
-from airflow.utils.types import NOTSET
 
 from tests_common.test_utils.db import clear_db_dags, clear_db_runs
 
 if TYPE_CHECKING:
     from airflow.jobs.job import Job
+
+CHUNK_SIZE_POSITIVE_INT = "Chunk size must be a positive integer"
 
 
 @pytest.fixture
@@ -53,29 +53,11 @@ def clear_db():
 
 
 class TestHelpers:
-    @pytest.mark.db_test
-    @pytest.mark.usefixtures("clear_db")
-    def test_render_log_filename(self, create_task_instance):
-        try_number = 1
-        dag_id = "test_render_log_filename_dag"
-        task_id = "test_render_log_filename_task"
-        logical_date = timezone.datetime(2016, 1, 1)
-
-        ti = create_task_instance(dag_id=dag_id, task_id=task_id, logical_date=logical_date)
-        filename_template = "{{ ti.dag_id }}/{{ ti.task_id }}/{{ ts }}/{{ try_number }}.log"
-
-        ts = ti.get_template_context()["ts"]
-        expected_filename = f"{dag_id}/{task_id}/{ts}/{try_number}.log"
-
-        rendered_filename = helpers.render_log_filename(ti, try_number, filename_template)
-
-        assert rendered_filename == expected_filename
-
     def test_chunks(self):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=CHUNK_SIZE_POSITIVE_INT):
             list(helpers.chunks([1, 2, 3], 0))
 
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=CHUNK_SIZE_POSITIVE_INT):
             list(helpers.chunks([1, 2, 3], -3))
 
         assert list(helpers.chunks([], 5)) == []
@@ -136,7 +118,7 @@ class TestHelpers:
         assert build_airflow_dagrun_url(dag_id="somedag", run_id="abc123") == expected_url
 
     @pytest.mark.parametrize(
-        "key_id, message, exception",
+        ("key_id", "message", "exception"),
         [
             (3, "The key has to be a string and is <class 'int'>:3", TypeError),
             (None, "The key has to be a string and is <class 'NoneType'>:None", TypeError),
@@ -148,15 +130,25 @@ class TestHelpers:
                 "key with space",
                 "The key 'key with space' has to be made of alphanumeric "
                 "characters, dashes, dots and underscores exclusively",
-                AirflowException,
+                ValueError,
             ),
             (
                 "key_with_!",
                 "The key 'key_with_!' has to be made of alphanumeric "
                 "characters, dashes, dots and underscores exclusively",
-                AirflowException,
+                ValueError,
             ),
-            (" " * 251, f"The key: {' ' * 251} has to be less than 250 characters", AirflowException),
+            (" " * 251, "The key has to be less than 250 characters, not 251", ValueError),
+            (
+                "my..key",
+                "The key 'my..key' must not contain consecutive dots ('..') to prevent path traversal",
+                ValueError,
+            ),
+            (
+                "..",
+                "The key '..' must not contain consecutive dots ('..') to prevent path traversal",
+                ValueError,
+            ),
         ],
     )
     def test_validate_key(self, key_id, message, exception):
@@ -188,7 +180,7 @@ class TestHelpers:
             assert_exactly_one(*row)
 
     def test_exactly_one_should_fail(self):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="Not supported for iterable args"):
             exactly_one([True, False])
 
     def test_at_most_one(self):
@@ -220,7 +212,7 @@ class TestHelpers:
             assert_at_most_one(*row)
 
     @pytest.mark.parametrize(
-        "mode, expected",
+        ("mode", "expected"),
         [
             (
                 "strict",
@@ -248,6 +240,29 @@ class TestHelpers:
         d1 = {"a": None, "b": "", "c": "hi", "d": l1}
         d2 = {"a": None, "b": "", "c": d1, "d": l1, "e": [None, "", 0, d1, l1, [""]], "f": {}, "g": [""]}
         assert prune_dict(d2, mode=mode) == expected
+
+    @pytest.mark.parametrize(
+        ("func_name", "target_module"),
+        [
+            ("render_template_as_native", "airflow.sdk.definitions.context"),
+            ("render_template_to_string", "airflow.sdk.definitions.context"),
+            ("prevent_duplicates", "airflow.sdk.definitions.mappedoperator"),
+        ],
+    )
+    def test_deprecated_imports(self, func_name, target_module):
+        import importlib
+
+        with pytest.deprecated_call():
+            imported_func = getattr(helpers, func_name)
+        target_mod = importlib.import_module(target_module)
+        expected_func = getattr(target_mod, func_name)
+        assert imported_func is expected_func
+
+    def test_deprecated_imports_unknown_attribute(self):
+        with pytest.raises(
+            AttributeError, match="module 'airflow.utils.helpers' has no attribute 'non_existent_func'"
+        ):
+            _ = helpers.non_existent_func
 
 
 class MockJobRunner(BaseJobRunner):

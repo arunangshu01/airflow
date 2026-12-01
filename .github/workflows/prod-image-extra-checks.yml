@@ -20,6 +20,13 @@ name: PROD images extra checks
 on:  # yamllint disable-line rule:truthy
   workflow_call:
     inputs:
+      merge-with:
+        description: >-
+          The base branch commit and merge base to merge the pushed commit with, space-separated;
+          empty outside fork CI runs.
+        required: false
+        default: ""
+        type: string
       runners:
         description: "The array of labels (in json form) determining runners."
         required: true
@@ -59,36 +66,16 @@ on:  # yamllint disable-line rule:truthy
 permissions:
   contents: read
 jobs:
-  myssql-client-image:
-    uses: ./.github/workflows/prod-image-build.yml
-    with:
-      runners: ${{ inputs.runners }}
-      platform: ${{ inputs.platform }}
-      build-type: "MySQL Client"
-      upload-image-artifact: "false"
-      upload-package-artifact: "false"
-      install-mysql-client-type: "mysql"
-      python-versions: ${{ inputs.python-versions }}
-      default-python-version: "${{ inputs.default-python-version }}"
-      branch: ${{ inputs.branch }}
-      # Always build images during the extra checks and never push them
-      push-image: "false"
-      use-uv: "true"
-      upgrade-to-newer-dependencies: ${{ inputs.upgrade-to-newer-dependencies }}
-      constraints-branch: ${{ inputs.constraints-branch }}
-      docker-cache: ${{ inputs.docker-cache }}
-      disable-airflow-repo-cache: ${{ inputs.disable-airflow-repo-cache }}
-      prod-image-build: "true"
-
   pip-image:
     uses: ./.github/workflows/prod-image-build.yml
     with:
+      merge-with: ${{ inputs.merge-with }}
       runners: ${{ inputs.runners }}
       platform: ${{ inputs.platform }}
       build-type: "pip"
       upload-image-artifact: "false"
       upload-package-artifact: "false"
-      install-mysql-client-type: "mysql"
+      install-mysql-client-type: "mariadb"
       python-versions: ${{ inputs.python-versions }}
       default-python-version: "${{ inputs.default-python-version }}"
       branch: ${{ inputs.branch }}

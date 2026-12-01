@@ -23,9 +23,8 @@
 
 Package ``apache-airflow-providers-edge3``
 
-Release: ``1.1.3``
+Release: ``5.1.1``
 
-Release Date: ``|PypiReleaseDate|``
 
 Handle edge workers on remote sites via HTTP(s) connection and orchestrates work over distributed sites.
 
@@ -49,27 +48,30 @@ This is a provider package for ``edge3`` provider. All classes for this provider
 are in ``airflow.providers.edge3`` python package.
 
 You can find package information and changelog for the provider
-in the `documentation <https://airflow.apache.org/docs/apache-airflow-providers-edge3/1.1.3/>`_.
+in the `documentation <https://airflow.apache.org/docs/apache-airflow-providers-edge3/5.1.1/>`_.
 
 Installation
 ------------
 
-You can install this package on top of an existing Airflow 2 installation (see ``Requirements`` below
+You can install this package on top of an existing Airflow installation (see ``Requirements`` below
 for the minimum Airflow version supported) via
 ``pip install apache-airflow-providers-edge3``
 
-The package supports the following python versions: 3.10,3.11,3.12,3.13
+The package supports the following python versions: 3.11,3.12,3.13,3.14
 
 Requirements
 ------------
 
-==================  ===================
-PIP package         Version required
-==================  ===================
-``apache-airflow``  ``>=2.10.0``
-``pydantic``        ``>=2.11.0``
-``retryhttp``       ``>=1.2.0,!=1.3.0``
-==================  ===================
+==========================================  ===================
+PIP package                                 Version required
+==========================================  ===================
+``apache-airflow``                          ``>=3.0.0,!=3.1.0``
+``apache-airflow-providers-common-compat``  ``>=1.15.0``
+``pydantic``                                ``>=2.11.0``
+``retryhttp``                               ``>=1.4.0``
+``aiofiles``                                ``>=23.2.0``
+``aiohttp``                                 ``>=3.14.0``
+==========================================  ===================
 
 The changelog for the provider package can be found in the
-`changelog <https://airflow.apache.org/docs/apache-airflow-providers-edge3/1.1.3/changelog.html>`_.
+`changelog <https://airflow.apache.org/docs/apache-airflow-providers-edge3/5.1.1/changelog.html>`_.

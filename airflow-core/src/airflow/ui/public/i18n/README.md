@@ -19,252 +19,220 @@
 
 # Internationalization (i18n) Policy
 
-## 1. Purpose & scope
+## Purpose and scope
 
-This document outlines the policy for internationalization (i18n) in Apache Airflow, detailing the lifecycle of translations within the project.
-This policy aims to avoid inconsistencies, maintenance issues, unclear ownership, and to ensure translation quality.
+This document defines the minimal policy for UI translations in Apache Airflow core. It exists to keep
+translations maintainable, reviewable, and consistent without adding unnecessary process.
 
-### Scope
+It applies to:
 
-This policy applies to:
-
-- Each supported locale included in `airflow-core/src/airflow/ui/public/i18n/locales`.
-- Contributors making changes in the default locale (English).
-- Contributors suggesting new locales to be added to the codebase.
-- Maintainers of supported locales in any role defined below.
-- Committers and PMC.
-- Release managers.
+- All supported locales in `airflow-core/src/airflow/ui/public/i18n/locales`.
+- Contributors changing the default locale (`en`).
+- Contributors proposing a new supported locale.
+- Translation owners, code owners, and committers reviewing translation-related PRs.
 
 > [!NOTE]
-> This policy currently applies only to changes made in Apache Airflow core, as i18n is not yet implemented for providers (including auth managers). When such support is added, this policy should be updated to reflect the expanded scope.
+> This policy currently applies only to Airflow core UI translations.
 
-## 2. Definitions
+## Core terms
 
-**Internationalization (i18n)** - The process of designing a software application so that it can be adapted to various languages and regions without engineering changes (see also the [Wikipedia article](https://en.wikipedia.org/wiki/Internationalization_and_localization)).
+- **Default locale**: English (`en`), the source and fallback for all other locales.
+- **Supported locale**: A locale that is present in the repository and listed in the UI configuration.
+- **Translation owner**: The person responsible for language quality and ongoing maintenance of a supported locale.
+- **Code owner**: The committer responsible for technical review and merge decisions for that locale.
+- **Translation sponsor**: A committer supporting a non-committer translation owner.
+- **Complete translation**: A locale that covers at least 90% of the terms in the default locale.
+- **Inactive owner**: A translation owner or code owner who is no longer actively maintaining the locale, for
+  example because they have not contributed to Airflow for more than 12 months or the locale has remained
+  incomplete for two consecutive major or minor releases.
 
-**Supported locale** - An officially accepted locale in `airflow-core/src/airflow/ui/public/i18n/locales`.
+## Ownership
 
-**Default locale** - English (`en`), the primary locale and fallback for all other locales.
+Each supported non-English locale must have:
 
-**Translation owner** - Designated contributor responsible for maintaining a supported locale.
+- At least one translation owner.
+- At least one code owner listed in `.github/CODEOWNERS`.
 
-**Code owner** - Apache Airflow committer with write permissions, listed in  `.github/CODEOWNERS`.
+A single committer may serve in both roles. When the translation owner is not a committer, a committer must
+act as translation sponsor.
 
-**Translation sponsor** - Apache Airflow committer supporting a non-committer translation owner (e.g., by communicating in the dev list or merging Pull Requests on their behalf).
+Translation owners are responsible for language quality, consistency, and keeping the locale reasonably current.
+Code owners are responsible for technical review, merge decisions, and making sure the locale still has active
+maintainers.
 
-**Engaged translator** - Active contributor participating in translation without formal ownership.
+Having more than one translation owner for a locale is recommended, but not required.
 
-**Inactive translation/code owner** — A translation/code owner is considered inactive if they meet either of the following criteria:
+## Communication
 
-- The locale under their responsibility has remained incomplete for at least 2 consecutive releases.
-- They have not participated in the Apache Airflow project for more than 12 months.
+Translation-related decisions that affect supported locales, ownership, or policy should happen in public
+through the dev list.
 
-**Dev list** - The Apache Airflow development mailing list: dev@airflow.apache.org.
+Locale owners and other regular translation contributors should also join the `#i18n` Slack channel for
+day-to-day coordination and for release-time notifications about last-minute string changes.
 
-## 3. Wording/Phrasing
+## Adding or removing a supported locale
 
-- Unless explicitly stated otherwise, all references to directories and files in this document pertain to those in the `main` branch.
-- Where emphasised by capital letters, the keywords "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD",
-"SHOULD NOT", "RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in RFC 2119.
+### Adding a locale
 
-## 4. Roles & responsibilities
+A new locale may be added when all of the following are true:
 
-### 4.1. Translation owner
+- The locale has an identified translation owner and code owner.
+- The ownership arrangement has been approved through the dev list process described below before merge.
+- The locale is added to the repository and UI configuration.
+- The locale follows the translation guidance in this document and the locale-specific guide, if one exists.
 
-- Translation owners are responsible for the following, in their assigned supported locale, according to the established quality standards and procedures stated below:
-  - Ensuring locale remains up-to-date with source code changes in the default locale.
-  - Reviewing the language aspects of translation-related Pull Requests (PRs).
-  - Resolving translation-related conflicts in PRs.
-  - Ensuring translation reflects current language usage and terminology.
-  - Resolving translation-related GitHub issues and discussions.
+The PR for a new locale should include:
 
-### 4.2. Code owner
+- A locale-specific translation guide file at `.agents/skills/airflow-translations/locales/<locale>.md`
+- Locale files under `airflow-core/src/airflow/ui/public/i18n/locales/<locale>`.
+- Updates to `airflow-core/src/airflow/ui/src/i18n/config.ts`.
+- Updates to `dev/breeze/src/airflow_breeze/commands/ui_commands.py`.
+- Updates to `.github/CODEOWNERS`.
+- Updates to the table at the bottom of this file.
 
-- Code owners are responsible for the following, in their assigned supported locale, according to the procedures stated below:
-  - Reviewing the technical aspects of translation-related PRs (e.g., linting, formatting, etc.).
-  - Merging translation-related PRs approved by the translation owner.
-  - Resolving translation-related conflicts in PRs, when there's a conflict between translation owners.
-  - Managing translation-related GitHub issues and discussions, when needed (e.g., closing GitHub issues).
-- Code owners who act as translation sponsors are also responsible for:
-  - Ensuring that the translation owner is active and able to maintain the translation.
-  - Act according to section 6.4 when the translation owner relinquishes their role or become inactive.
+### Relinquishing translation/code ownership
 
-### 4.3. Engaged translator
+- When a code owner asks to relinquish their role, or they become inactive, any other committer should:
 
-- Engaged translators do not have any formal responsibilities, but they are encouraged to contribute to supported locales by:
-  - Suggesting improvements.
-  - Reviewing PRs.
-  - Reporting issues or inconsistencies in translations.
-  - Participating in discussions related to translations.
-  - Assisting translation owners with their tasks.
-  - Being 3rd party reviewers for translation-related conflicts, when needed.
-- Engaged translators may be mentioned in a comment in the `.github/CODEOWNERS` file.
-- Suitable candidates for translation ownership may be suggested from engaged translators, upon their consent and approval by the procedure in section 6.1.
+  - Raise a PR for removal of the previous code owner from the `.github/CODEOWNERS` file.
+  - Post a thread in the dev list that they step in as the code owner.
 
-## 5. Requirements
+- When a translation owner asks to relinquish their role, or they become inactive, and there are no other active translation owners, the code owner should:
 
-### 5.1. Translation ownership and code ownership
+  - Raise a PR for removal of the translation owner from the `.github/CODEOWNERS` file.
+  - Post a thread in the dev list that they are looking for assigning someone else as the translation owner within 30 days.
+  - If a replacement is found within this time, they should be approved according to the ownership approval procedure below.
+  - Otherwise, the code owner should raise a vote in the dev list for the removal of the translation from the codebase, with PMC and committers' votes counted as binding.
 
-- Each supported locale, except for the default language, MUST have at least one translation owner and at least one code owner assigned at all times, with these considerations:
-  - Ownership for both roles MUST be approved according to the process discussed in section 6.1.
-  - A single Apache Airflow committer MAY serve as both code owner and translation owner for the same locale.
-  - If none of the translation owners are code owners - there MAY be a translation sponsor assigned as a code owner.
-- When the above is not met, steps mentioned in section 6.4 SHOULD be taken by the appropriate roles.
+## Procedures
 
-> [!NOTE]
-> It is welcomed and desired to have more than one translation owner to enable peer reviews and provide coverage during absences.
+### Approval of ownership candidates
 
-### 5.2. Adding new locales
+- The designated code owner should post a thread to the dev list that includes the following details:
+  - The locale being suggested, including a link to the PR.
+  - Designated code owner(s) and translation owner(s) in the suggested locale.
+  - If the code owner is sponsored, they should indicate this as well. Specifically, if there is only one translation owner, the code owner should also declare how they plan to approve the language aspects of PRs.
+- Within the thread, the code owner should demonstrate that the translation owner is suitable for the role,
+  including sufficient proficiency in the target language and, for non-committers, the ability to maintain
+  translation files through the normal PR process.
+- Approval of any translation owner who is not a committer requires at least one binding vote of 1 PMC member, and no objections from other committers or PMC.
+- Approval of any translation owner who is also a code owner (committer) does not need to be voted on.
 
-To accept a new supported locale to the codebase, it MUST be approved through the process discussed in section 6.2.
+## Expectations for translation changes
 
-### 5.3. Translation owners candidates
+### Default locale changes
 
-- Translation owners candidates MUST declare and demonstrate a sufficient level of proficiency in the target language for translation purposes, including technical terminology (as detailed in section 6.5).
-- Translation owners candidates, who are non-committers, MUST also meet the following criteria:
-     - They are active long-term contributors to the Apache Airflow project at the time of request.
-     - They have basic skills of working with Git and GitHub, as well as modifying JSON translation files within their target language.
-     - They have the support of an Apache Airflow committer who will act as a translation sponsor.
+English is the source of truth. When contributors add, rename, or substantially rephrase English terms, they
+should make downstream translation work easy.
 
-### 5.4. Resolution of translation conflicts
+- New or materially changed strings should be easy to detect in other locales.
+- If a key is rephrased significantly, renaming the key is preferred so missing translations are visible.
+- If a key is only moved or renamed without changing meaning, the contributor making that refactor should update
+  the locale files rather than leaving cleanup to translation owners.
+- In some cases, it may be more cost-effective to update the non-English locales in the same PR as the default-locale change, for example by using LLM-assisted translation. In that case, separate explicit approval from translation owners or code owners for each locale update is not required.
 
-Translation conflicts MUST be resolved according to the procedures outlined in section 6.3.
+### Non-Default locale changes
 
-### 5.5. Adding or rephrasing terms
+Translations should:
 
-- When new terms are added to the default locale, all translation owners SHOULD create a follow-up PR to comply with the changes in their assigned locale.
-- When existing terms are rephrased in the default language (key is the same but value changed), all translation owners SHOULD do the same as above, if the change in the intent or meaning affects the translation.
-- In busy times with many parallel UI changes it is acceptable to batch changes together. Differences SHOULD be cleared prior to a release at the latest.
+- Preserve the meaning and intent of the English source.
+- Keep technical terminology consistent.
+- Preserve placeholders, formatting, and interpolation variables.
+- Follow local language conventions without changing product behavior.
+- Stay at or above the completeness threshold over time.
 
-> [!NOTE]
-> Tooling for detecting missing terms is available (see Tools & Resources section below).
-
-### 5.6. Deprecating / refactoring terms
-
-- When existing terms are deprecated or refactored in the default locale (key renamed/relocated but value unchanged), **the contributor initiating the change holds responsible for updating all relevant locale files, and not any of the locale's owners**. When such available, automation through Breeze tooling SHOULD be used.
-
-### 5.7. Merging of translation-related Pull Requests (PRs)
-
-- Before merging any translation-related PR, it MUST be:
-   - Approved by a translation owner of the respective locale for language aspects, according to the standards and guidelines.
-     - When a translation owner initiates a PR and is the only one assigned to the locale, they SHOULD instead ask for approval from a third party (e.g., engaged translator), or if such is not available, declare their self-approval for the language aspects.
-   - Approved by a code owner, or another committer on their behalf, for technical aspects (e.g., linting, formatting, etc.).
-- Before merging a translation-related PR, the translation SHOULD be checked for completeness using the provided tools (see section 8).
-
-> [!WARNING]
-> In languages with different word order than English, or in Right-To-Left (RTL) languages, it is important to validate that the changes are properly reflected in the UI.
-> If they are not, please raise a GitHub issue or a PR for fixing it (separately from the translation PR).
-
-### 5.8. Version release
-
-- Release managers MUST follow the requirements for releasing changes in supported locales defined in the [Release Management Policy](../../../../../../dev/README_RELEASE_AIRFLOW.md).
-
-## 6. Procedures
-
-### 6.1. Approval of ownership candidates
-
-- The designated code owner, should post a thread to the dev list, requesting the approval of:
-  - Introducing a new locale (including a link to the PR)
-  - Translation owner(s) in the suggested locale for non committer candidates. (sponsored)
-- Within the thread, the code owner should demonstrate that the translation owner is suitable for the role, according to the requirements in section 5.3.
-- Approval of any translation owner who is not a committer requires at least one binding vote of 1 PMC member, and no objections from other committers/PMC.
-- Approval of any translation owner who is also a code owner (committer) do not need to be voted on.
-
-### 6.2. Approval of a new locale
-
-The following steps outline the process for approving a new locale to be added to the supported locales:
-
-- Creating a PR for adding the suggested locale to the codebase ([see example](https://github.com/apache/airflow/pull/51258/files)), which includes:
-    - The locale files (translated according to the guidelines) in the `airflow-core/src/airflow/ui/public/i18n/locales/<LOCALE_CODE>` directory, where `<LOCALE_CODE>` is the code of the language according to ISO 639-1 standard (e.g., `fr` for French). Languages with regional variants should be handled in separate directories, where the name is suffixed with `-<VARIANT>`, and `<VARIANT>` is the variant that follows ISO 3166-1 or UN M.49 codes in lowercase (e.g., `zh-tw` for Taiwanese Mandarin).
-    - Making the required modifications in `airflow-core/src/airflow/ui/src/i18n/config.ts` ([see example](https://github.com/apache/airflow/pull/51258/files#diff-bfb4d5fafd26d206fb4a545a41ba303f33d15a479d21e0a726fd743bdf9717ff)).
-    - Changes to the `.github/CODEOWNERS` file to include the designated code owner(s) and translation owner(s) for the new locale, considering the following:
-        - A code owner who is also a translation sponsor should be indicated in a comment as well.
-        - If the PR author is neither eligible nor willing to become both of these roles, they should suggest relevant candidates for the missing role(s), or call for volunteers.
-- Applying the procedure in section 6.1. to approve the identities of the code owner(s) and the translation owner(s).
-- Only after the steps above are completed, the PR for the new translation may be merged (by the requirements in section 5.7).
-
-### 6.3. Translation conflict resolution
-
-When a translation conflict arises in a locale-related PR, the following steps will be taken in order:
-
-- The involved parties should first try to reach a consensus through discussion in the PR.
-- If no consensus is reached, a translation owner may decide the outcome.
-- If multiple translation owners are involved and cannot reach consensus, the code owner will decide. If the code owner is sponsored,
-they should base their decision on a neutral source (e.g., a third-party opinion, translation tool, or LLM).
-- If the conflict is between code owners, a PMC member will be involved to resolve the conflict.
-
-### 6.4. Relinquishing translation/code ownership
-
- - When a code owner asks to relinquish their role, or they become inactive, any another committer should:
-    - Raise a PR for removal of the previous code owner from the `.github/CODEOWNERS` file.
-    - Post a thread in the dev list that they step in as the code owner (either as a translation sponsor, or a translation owner according to steps discussed in section 6.1).
- - When a translation owner asks to relinquish their role, or they become inactive, and there are no other active translation owners, the code owner should:
-    - Raise a PR for removal of the translation owner from the `.github/CODEOWNERS` file.
-    - Post a thread in the dev list that they are looking for assigning someone else as the translation owner within 30 days.
-    - If a replacement is found within this time, they should be approved according to section 6.1.
-    - Otherwise, the code owner should raise a vote in the dev list for the removal of the translation from the codebase (7 days vote, PMC and committers votes are counted as binding).
-
-### 6.5 Demonstrating language proficiency
-
-Language proficiency for translation owners can be demonstrated through any of the following means:
-
-- Communications in open-source projects, social media, mailing lists, forums, or any other platforms in the target language.
-- Direct communication with a proficient committer in the target language.
-- Official language certifications (this is not a mandatory requirement).
-
-## 7. Standards & guidelines
+Locale-specific guideline files take precedence over the general guidance in this document.
 
 > [!CAUTION]
-> Usage of language that defies Apache Airflow's [code of conduct](http://airflow.apache.org/code-of-conduct/) is prohibited in any circumstances.
+> Translation content must comply with the Apache Airflow Code of Conduct.
 
-- Translations should be based on the default language (English). When translating a language that has already a similar translation supported
-(e.g., Portuguese vs. Spanish), the other language might be used as a reference, but still the default language (English) should be the primary source for translations.
-- Translations should be accurate, maintaining original meaning and intent.
-- Translations should be complete, covering all terms and phrases in the default language.
-- Translation of technical terminology should be consistent (for example: Dag, Task, Operator, etc.).
-- Language should be polite and neutral in tone.
-- Local conventions should be considered (e.g., date formats, number formatting, formal vs. informal tone, etc.).
-  - In case that local conventions requires deviation from any of these guidelines, exceptions may be requested via PR or a thread in the dev list.
-- Formatting, placeholders, and variable substitutions must be preserved.
+## Review and merge expectations
 
-## 8. Tools & resources
+Before merging a translation-related PR:
 
-### 8.1. Checking completeness of i18n files
+- Language changes should be approved by a translation owner for that locale.
+- Technical changes may be approved and merged by any committer. However, the code owner has an added responsibility for the locale, so it is preferable to involve them.
+- Completeness should be checked with the available tooling.
 
-All files:
+If a locale has only one translation owner and that person authors the PR, an additional reviewer is preferred.
+When that is not practical, the code owner may use a trusted third-party review method, including LLM-assisted
+review, before merging (for example, GitHub Copilot or Claude).
 
-```bash
-uv run dev/i18n/check_translations_completeness.py
-```
+When review relies on a single translation owner together with a translation sponsor, the code owner should use
+a trusted neutral third-party opinion for language questions when needed.
 
-Files for specific languages:
+When a translation dispute cannot be resolved in the PR discussion:
 
-```bash
-uv run dev/i18n/check_translations_completeness.py --language <language_code>
-```
+- A translation owner resolves language questions for their locale.
+- If multiple translation owners disagree, the code owner decides, using a trusted neutral third-party opinion
+  when needed.
+- If code owners disagree, a PMC member should be involved to resolve the conflict.
 
-Where `<language_code>` is the code of the language you want to check, e.g., `en`, `fr`, `de`, etc.
+For RTL languages, languages with significantly different word order, or languages that typically require much longer text, a UI check is strongly recommended in addition to file-level review.
 
-Adding missing translations (with `TODO: translate` prefix):
+## Tools
+
+Check completeness for all locales:
 
 ```bash
-uv run dev/i18n/check_translations_completeness.py --language <language_code> --add-missing
+breeze ui check-translation-completeness
 ```
 
-## 9. Compliance & enforcement
+Check a specific locale:
 
-> [!NOTE]
-> As of the time of writing, this policy is not enforced by any automated checks.
-> The following describe the desired future state of compliance and enforcement.
+```bash
+breeze ui check-translation-completeness --language <language_code>
+```
 
-- Automated checks SHOULD verify once in a while that all languages have corresponding entries for new terms in the default language. When translations are missing, relevant code owners should be notified.
-- Automated checks SHOULD allow a person doing translation to select the language and aid them in adding new translations so that they do not have to compare them manually. Possibly it can be done by adding `-–add-missing` to the verifying script that will add new entries with `TODO: translate: ENGLISH VERSION` and add pre-commit to not allow such `TODO:` entries to be committed.
+Add missing entries for a locale:
 
-## 10. Exceptions
+```bash
+breeze ui check-translation-completeness --language <language_code> --add-missing
+```
 
-If any exceptions to this policy are needed, they MUST be discussed and approved by voting in the dev list beforehand.
+Remove unused entries for a locale:
 
-## 11. Review and updates
+```bash
+breeze ui check-translation-completeness --language <language_code> --remove-unused
+```
 
-This policy will be reviewed and updated as needed to ensure it remains relevant and effective.
-Depending on the nature of the change, suggested updates might need to be discussed and approved by voting in the dev list.
+Remove unused entries for all locales:
+
+```bash
+breeze ui check-translation-completeness --remove-unused
+```
+
+Print the report as machine-readable JSON, e.g. for scripts or agents (stdout carries only the JSON document, so it can be piped straight to `jq`):
+
+```bash
+breeze ui check-translation-completeness --language <language_code> --json
+```
+
+## Locale-specific guidance
+
+Before translating, read the locale-specific guide if one exists. Those files contain glossary and style choices
+for the target language and override the general guidance in this document when there is a conflict. They are
+primarily intended for LLM-assisted translation work, but can also be used by human contributors.
+
+| Locale Code | Language                | Guideline File                  |
+| ----------- | ----------------------- | ------------------------------- |
+| `ar`        | Arabic                  | [.agents/skills/airflow-translations/locales/ar.md](../../../../../../.agents/skills/airflow-translations/locales/ar.md)  |
+| `ca`        | Catalan                 | [.agents/skills/airflow-translations/locales/ca.md](../../../../../../.agents/skills/airflow-translations/locales/ca.md)  |
+| `de`        | German                  | [.agents/skills/airflow-translations/locales/de.md](../../../../../../.agents/skills/airflow-translations/locales/de.md)  |
+| `el`        | Greek                   | [.agents/skills/airflow-translations/locales/el.md](../../../../../../.agents/skills/airflow-translations/locales/el.md)  |
+| `es`        | Spanish                 | [.agents/skills/airflow-translations/locales/es.md](../../../../../../.agents/skills/airflow-translations/locales/es.md)  |
+| `fr`        | French                  | [.agents/skills/airflow-translations/locales/fr.md](../../../../../../.agents/skills/airflow-translations/locales/fr.md)  |
+| `he`        | Hebrew                  | [.agents/skills/airflow-translations/locales/he.md](../../../../../../.agents/skills/airflow-translations/locales/he.md)  |
+| `hi`        | Hindi                   | [.agents/skills/airflow-translations/locales/hi.md](../../../../../../.agents/skills/airflow-translations/locales/hi.md)  |
+| `hu`        | Hungarian               | [.agents/skills/airflow-translations/locales/hu.md](../../../../../../.agents/skills/airflow-translations/locales/hu.md)  |
+| `it`        | Italian                 | [.agents/skills/airflow-translations/locales/it.md](../../../../../../.agents/skills/airflow-translations/locales/it.md)  |
+| `ja`        | Japanese                | [.agents/skills/airflow-translations/locales/ja.md](../../../../../../.agents/skills/airflow-translations/locales/ja.md)  |
+| `ko`        | Korean                  | [.agents/skills/airflow-translations/locales/ko.md](../../../../../../.agents/skills/airflow-translations/locales/ko.md)  |
+| `nl`        | Dutch                   | [.agents/skills/airflow-translations/locales/nl.md](../../../../../../.agents/skills/airflow-translations/locales/nl.md)  |
+| `pl`        | Polish                  | [.agents/skills/airflow-translations/locales/pl.md](../../../../../../.agents/skills/airflow-translations/locales/pl.md)  |
+| `pt`        | Portuguese              | [.agents/skills/airflow-translations/locales/pt.md](../../../../../../.agents/skills/airflow-translations/locales/pt.md)  |
+| `ru`        | Russian                 | [.agents/skills/airflow-translations/locales/ru.md](../../../../../../.agents/skills/airflow-translations/locales/ru.md)  |
+| `th`        | Thai                    | [.agents/skills/airflow-translations/locales/th.md](../../../../../../.agents/skills/airflow-translations/locales/th.md)  |
+| `tr`        | Turkish                 | [.agents/skills/airflow-translations/locales/tr.md](../../../../../../.agents/skills/airflow-translations/locales/tr.md)  |
+| `zh-CN`     | Simplified Chinese      | [.agents/skills/airflow-translations/locales/zh-CN.md](../../../../../../.agents/skills/airflow-translations/locales/zh-CN.md) |
+| `zh-TW`     | Traditional Chinese     | [.agents/skills/airflow-translations/locales/zh-TW.md](../../../../../../.agents/skills/airflow-translations/locales/zh-TW.md) |

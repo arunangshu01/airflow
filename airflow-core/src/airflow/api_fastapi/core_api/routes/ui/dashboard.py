@@ -16,13 +16,16 @@
 # under the License.
 from __future__ import annotations
 
+from decimal import ROUND_FLOOR, Context
+from typing import TYPE_CHECKING, cast
+
 from fastapi import Depends, status
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.sql.expression import case, false
 
 from airflow._shared.timezones import timezone
 from airflow.api_fastapi.auth.managers.models.resource_details import DagAccessEntity
-from airflow.api_fastapi.common.db.common import SessionDep
+from airflow.api_fastapi.common.db.common import EXACT_COUNT_LIMIT, SessionDep
 from airflow.api_fastapi.common.parameters import DateTimeQuery, OptionalDateTimeQuery
 from airflow.api_fastapi.common.router import AirflowRouter
 from airflow.api_fastapi.core_api.datamodels.ui.dashboard import (
@@ -32,11 +35,46 @@ from airflow.api_fastapi.core_api.datamodels.ui.dashboard import (
 from airflow.api_fastapi.core_api.openapi.exceptions import create_openapi_http_exception_doc
 from airflow.api_fastapi.core_api.security import ReadableDagsFilterDep, requires_access_dag
 from airflow.models.dag import DagModel
-from airflow.models.dagrun import DagRun, DagRunType
+from airflow.models.dagrun import DagRun
 from airflow.models.taskinstance import TaskInstance
 from airflow.utils.state import DagRunState, TaskInstanceState
 
+if TYPE_CHECKING:
+    from sqlalchemy.orm import Session
+
 dashboard_router = AirflowRouter(tags=["Dashboard"], prefix="/dashboard")
+
+
+_ROUNDING = Context(prec=2, rounding=ROUND_FLOOR)
+
+
+def _round_down(value: int) -> int:
+    """Round to two significant digits, never upwards: that would claim uncounted rows."""
+    return int(_ROUNDING.create_decimal(value))
+
+
+def _compute_state_counts(
+    model, filters, *, session: Session, join=None, null_label: str | None = None
+) -> tuple[dict[str, int], bool]:
+    """
+    Per-state counts for the window, and whether they are lower bounds rather than exact.
+
+    A scan that stopped early counted only some of the rows, but each count is still a floor
+    on the real value.
+    """
+    stmt = select(model.state.label("state")).select_from(model)
+    if join is not None:
+        stmt = stmt.join(join)
+    window = stmt.where(*filters).limit(EXACT_COUNT_LIMIT + 1).subquery()
+    rows = session.execute(select(window.c.state, func.count().label("cnt")).group_by(window.c.state)).all()
+    are_lower_bounds = sum(row.cnt for row in rows) > EXACT_COUNT_LIMIT
+    counts: dict[str, int] = {}
+    for row in rows:
+        label = row.state or null_label
+        if label is None:
+            continue
+        counts[label] = _round_down(row.cnt) if are_lower_bounds else row.cnt
+    return counts, are_lower_bounds
 
 
 @dashboard_router.get(
@@ -55,58 +93,42 @@ def historical_metrics(
 ) -> HistoricalMetricDataResponse:
     """Return cluster activity historical metrics."""
     current_time = timezone.utcnow()
-    permitted_dag_ids = readable_dags_filter.value
-    # DagRuns
-    dag_run_types = session.execute(
-        select(DagRun.run_type, func.count(DagRun.run_id))
-        .where(
-            func.coalesce(DagRun.start_date, current_time) >= start_date,
-            func.coalesce(DagRun.end_date, current_time) <= func.coalesce(end_date, current_time),
-        )
-        .where(DagRun.dag_id.in_(permitted_dag_ids))
-        .group_by(DagRun.run_type)
-    ).all()
+    permitted_dag_ids = cast("set[str]", readable_dags_filter.value)
 
-    dag_run_states = session.execute(
-        select(DagRun.state, func.count(DagRun.run_id))
-        .where(
-            func.coalesce(DagRun.start_date, current_time) >= start_date,
-            func.coalesce(DagRun.end_date, current_time) <= func.coalesce(end_date, current_time),
-        )
-        .where(DagRun.dag_id.in_(permitted_dag_ids))
-        .group_by(DagRun.state)
-    ).all()
+    end_bound = end_date if end_date is not None else current_time
+    dag_run_filters = [
+        DagRun.run_after >= start_date,
+        DagRun.run_after <= end_bound,
+        DagRun.dag_id.in_(permitted_dag_ids),
+    ]
 
-    # TaskInstances
-    task_instance_states = session.execute(
-        select(TaskInstance.state, func.count(TaskInstance.run_id))
-        .join(TaskInstance.dag_run)
-        .where(
-            func.coalesce(DagRun.start_date, current_time) >= start_date,
-            func.coalesce(DagRun.end_date, current_time) <= func.coalesce(end_date, current_time),
-        )
-        .where(DagRun.dag_id.in_(permitted_dag_ids))
-        .group_by(TaskInstance.state)
-    ).all()
+    # Judged separately: dag runs often fit when task instances do not.
+    dag_run_states, dag_runs_are_lower_bounds = _compute_state_counts(
+        DagRun, dag_run_filters, session=session
+    )
+    task_instance_states, task_instances_are_lower_bounds = _compute_state_counts(
+        TaskInstance,
+        dag_run_filters,
+        session=session,
+        join=TaskInstance.dag_run,
+        null_label="no_status",
+    )
 
-    # Combining historical metrics response as dictionary
-    historical_metrics_response = {
-        "dag_run_types": {
-            **{dag_run_type.value: 0 for dag_run_type in DagRunType},
-            **dict(dag_run_types),
-        },
-        "dag_run_states": {
-            **{dag_run_state.value: 0 for dag_run_state in DagRunState},
-            **dict(dag_run_states),
-        },
-        "task_instance_states": {
-            "no_status": 0,
-            **{ti_state.value: 0 for ti_state in TaskInstanceState},
-            **{ti_state or "no_status": sum_value for ti_state, sum_value in task_instance_states},
-        },
-    }
-
-    return HistoricalMetricDataResponse.model_validate(historical_metrics_response)
+    return HistoricalMetricDataResponse.model_validate(
+        {
+            "dag_run_states": {
+                **{dag_run_state.value: 0 for dag_run_state in DagRunState},
+                **dag_run_states,
+            },
+            "task_instance_states": {
+                "no_status": 0,
+                **{ti_state.value: 0 for ti_state in TaskInstanceState},
+                **task_instance_states,
+            },
+            "dag_run_counts_are_lower_bounds": dag_runs_are_lower_bounds,
+            "task_instance_counts_are_lower_bounds": task_instances_are_lower_bounds,
+        }
+    )
 
 
 @dashboard_router.get(
@@ -117,44 +139,44 @@ def dag_stats(
     session: SessionDep,
     readable_dags_filter: ReadableDagsFilterDep,
 ) -> DashboardDagStatsResponse:
-    """Return basic DAG stats with counts of DAGs in various states."""
-    permitted_dag_ids = readable_dags_filter.value
-    latest_dates_subq = (
-        select(DagRun.dag_id, func.max(DagRun.logical_date).label("max_logical_date"))
-        .where(DagRun.logical_date.is_not(None))
-        .where(DagRun.dag_id.in_(permitted_dag_ids))
-        .group_by(DagRun.dag_id)
-        .subquery()
-    )
+    """Return basic Dag stats with counts of Dags in various states."""
+    permitted_dag_ids = cast("set[str]", readable_dags_filter.value)
 
-    latest_runs = (
+    latest_state = (
+        select(DagRun.state)
+        .where(DagRun.dag_id == DagModel.dag_id, DagRun.logical_date.is_not(None))
+        .order_by(DagRun.logical_date.desc())
+        .limit(1)
+        .correlate(DagModel)
+        .scalar_subquery()
+    )
+    dag_counts_query = (
         select(
-            DagModel.dag_id,
-            DagModel.is_paused,
-            DagRun.state,
+            func.coalesce(
+                func.sum(case((and_(DagModel.is_paused == false(), DagModel.is_draining == false()), 1))),
+                0,
+            ).label("active"),
+            func.coalesce(func.sum(case((latest_state == DagRunState.FAILED, 1))), 0).label("failed"),
         )
-        .join(DagModel, DagRun.dag_id == DagModel.dag_id)
-        .join(
-            latest_dates_subq,
-            (DagRun.dag_id == latest_dates_subq.c.dag_id)
-            & (DagRun.logical_date == latest_dates_subq.c.max_logical_date),
-        )
-        .where(DagRun.dag_id.in_(permitted_dag_ids))
-        .cte()
+        .select_from(DagModel)
+        .where(DagModel.is_stale == false())
+        .where(DagModel.dag_id.in_(permitted_dag_ids))
     )
+    dag_counts = session.execute(dag_counts_query).one()
 
-    combined_query = select(
-        func.coalesce(func.sum(case((latest_runs.c.is_paused == false(), 1))), 0).label("active"),
-        func.coalesce(func.sum(case((latest_runs.c.state == DagRunState.FAILED, 1))), 0).label("failed"),
-        func.coalesce(func.sum(case((latest_runs.c.state == DagRunState.RUNNING, 1))), 0).label("running"),
-        func.coalesce(func.sum(case((latest_runs.c.state == DagRunState.QUEUED, 1))), 0).label("queued"),
-    ).select_from(latest_runs)
-
-    counts = session.execute(combined_query).first()
+    active_states_query = (
+        select(DagRun.state, func.count(func.distinct(DagRun.dag_id)))
+        .join(DagModel, DagModel.dag_id == DagRun.dag_id)
+        .where(DagModel.is_stale == false())
+        .where(DagRun.dag_id.in_(permitted_dag_ids))
+        .where(DagRun.state.in_([DagRunState.RUNNING, DagRunState.QUEUED]))
+        .group_by(DagRun.state)
+    )
+    active_counts = {state: count for state, count in session.execute(active_states_query)}
 
     return DashboardDagStatsResponse(
-        active_dag_count=counts.active,
-        failed_dag_count=counts.failed,
-        running_dag_count=counts.running,
-        queued_dag_count=counts.queued,
+        active_dag_count=dag_counts.active,
+        failed_dag_count=dag_counts.failed,
+        running_dag_count=active_counts.get(DagRunState.RUNNING, 0),
+        queued_dag_count=active_counts.get(DagRunState.QUEUED, 0),
     )

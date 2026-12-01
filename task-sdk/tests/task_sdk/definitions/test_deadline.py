@@ -17,21 +17,16 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from typing import cast
+from unittest import mock
 
+import pendulum
 import pytest
+from task_sdk.definitions.test_callback import TEST_CALLBACK_KWARGS, TEST_CALLBACK_PATH, UNIMPORTABLE_DOT_PATH
 
-from airflow.sdk.definitions.deadline import (
-    AsyncCallback,
-    Callback,
-    DeadlineAlert,
-    DeadlineReference,
-    SyncCallback,
-)
-from airflow.serialization.serde import deserialize, serialize
-from airflow.utils.module_loading import qualname
-
-UNIMPORTABLE_DOT_PATH = "valid.but.nonexistent.path"
+from airflow.sdk.definitions.callback import AsyncCallback, SyncCallback
+from airflow.sdk.definitions.deadline import DeadlineAlert, DeadlineReference, VariableInterval
+from airflow.sdk.definitions.variable import Variable
+from airflow.sdk.exceptions import AirflowRuntimeError, RemovedInAirflow4Warning
 
 DAG_ID = "dag_id_1"
 RUN_ID = 1
@@ -41,27 +36,21 @@ REFERENCE_TYPES = [
     pytest.param(DeadlineReference.DAGRUN_LOGICAL_DATE, id="logical_date"),
     pytest.param(DeadlineReference.DAGRUN_QUEUED_AT, id="queued_at"),
     pytest.param(DeadlineReference.FIXED_DATETIME(DEFAULT_DATE), id="fixed_deadline"),
+    pytest.param(DeadlineReference.AVERAGE_RUNTIME, id="average_runtime"),
 ]
 
 
-async def empty_async_callback_for_deadline_tests():
-    """Used in a number of tests to confirm that Deadlines and DeadlineAlerts function correctly."""
-    pass
-
-
-def empty_sync_callback_for_deadline_tests():
-    """Used in a number of tests to confirm that Deadlines and DeadlineAlerts function correctly."""
-    pass
-
-
-TEST_CALLBACK_PATH = qualname(empty_async_callback_for_deadline_tests)
-TEST_CALLBACK_KWARGS = {"arg1": "value1"}
 TEST_DEADLINE_CALLBACK = AsyncCallback(TEST_CALLBACK_PATH, kwargs=TEST_CALLBACK_KWARGS)
 
 
 class TestDeadlineAlert:
+    class SubclassedCallback(SyncCallback):
+        """Stand-in for a Dag author's own Callback subclass, which DeadlineAlert must reject."""
+
+        ...
+
     @pytest.mark.parametrize(
-        "test_alert, should_equal",
+        ("test_alert", "should_equal"),
         [
             pytest.param(
                 DeadlineAlert(
@@ -158,184 +147,183 @@ class TestDeadlineAlert:
         alert_set = {alert1, alert2}
         assert len(alert_set) == 1
 
-
-class TestCallback:
     @pytest.mark.parametrize(
-        "callback_callable, expected_path",
+        ("test_callback", "expected_name", "expected_pass"),
         [
             pytest.param(
-                empty_sync_callback_for_deadline_tests,
-                qualname(empty_sync_callback_for_deadline_tests),
-                id="valid_sync_callable",
+                SyncCallback(TEST_CALLBACK_PATH),
+                "SyncCallback",
+                True,
+                id="sync_callback_passes",
             ),
             pytest.param(
-                empty_async_callback_for_deadline_tests,
-                qualname(empty_async_callback_for_deadline_tests),
-                id="valid_async_callable",
+                AsyncCallback(TEST_CALLBACK_PATH),
+                "AsyncCallback",
+                True,
+                id="async_callback_passes",
             ),
-            pytest.param(TEST_CALLBACK_PATH, TEST_CALLBACK_PATH, id="valid_path_string"),
-            pytest.param(lambda x: x, None, id="lambda_function"),
-            pytest.param(TEST_CALLBACK_PATH + "  ", TEST_CALLBACK_PATH, id="path_with_whitespace"),
-            pytest.param(UNIMPORTABLE_DOT_PATH, UNIMPORTABLE_DOT_PATH, id="valid_format_not_importable"),
+            pytest.param(
+                type(TEST_CALLBACK_PATH),
+                "type",
+                False,
+                id="non_callback_callable_fails",
+            ),
+            pytest.param(
+                SubclassedCallback(TEST_CALLBACK_PATH),
+                "SubclassedCallback",
+                False,
+                id="subclassed_callback_fails",
+            ),
+            pytest.param(
+                "not_a_callback",
+                "str",
+                False,
+                id="non_callback_fails",
+            ),
+            pytest.param(
+                None,
+                "NoneType",
+                False,
+                id="can_not_be_none",
+            ),
         ],
     )
-    def test_get_callback_path_happy_cases(self, callback_callable, expected_path):
-        path = Callback.get_callback_path(callback_callable)
-        if expected_path is None:
-            assert path.endswith("<lambda>")
+    def test_deadline_init_callback_type_checks(self, test_callback, expected_name, expected_pass):
+        if expected_pass:
+            alert = DeadlineAlert(
+                reference=DeadlineReference.DAGRUN_QUEUED_AT,
+                interval=timedelta(hours=1),
+                callback=test_callback,
+            )
+
+            assert alert.callback is test_callback
+            assert type(alert.callback).__name__ == expected_name
         else:
-            assert path == expected_path
+            with pytest.raises(
+                ValueError,
+                match=f"Callbacks must be `AsyncCallback` or `SyncCallback`, received {expected_name}",
+            ):
+                DeadlineAlert(
+                    reference=DeadlineReference.DAGRUN_QUEUED_AT,
+                    interval=timedelta(hours=1),
+                    callback=test_callback,
+                )
 
     @pytest.mark.parametrize(
-        "callback_callable, error_type",
+        ("test_interval", "expected_name", "expected_pass"),
         [
-            pytest.param(42, ImportError, id="not_a_string"),
-            pytest.param("", ImportError, id="empty_string"),
-            pytest.param("os.path", AttributeError, id="non_callable_module"),
+            pytest.param(timedelta(1), "timedelta", True, id="positive_timedelta_passes"),
+            pytest.param(timedelta(-1), "timedelta", True, id="negative_timedelta_passes"),
+            pytest.param(timedelta(0), "timedelta", True, id="zero_timedelta_passes"),
+            pytest.param(VariableInterval("var"), "VariableInterval", True, id="VariableInterval_passes"),
+            pytest.param(True, "bool", False, id="bool_fails"),
+            pytest.param("str", "str", False, id="string_fails"),
+            pytest.param(None, "NoneType", False, id="can_not_be_none"),
         ],
     )
-    def test_get_callback_path_error_cases(self, callback_callable, error_type):
-        expected_message = ""
-        if error_type is ImportError:
-            expected_message = "doesn't look like a valid dot path."
-        elif error_type is AttributeError:
-            expected_message = "is not callable."
+    def test_deadline_init_interval_type_checks(self, test_interval, expected_name, expected_pass):
+        if expected_pass:
+            alert = DeadlineAlert(
+                reference=DeadlineReference.DAGRUN_QUEUED_AT,
+                interval=test_interval,
+                callback=TEST_DEADLINE_CALLBACK,
+            )
 
-        with pytest.raises(error_type, match=expected_message):
-            Callback.get_callback_path(callback_callable)
+            assert alert.interval == test_interval
+            assert type(alert.interval).__name__ == expected_name
+        else:
+            with pytest.raises(
+                ValueError,
+                match=f"Interval must be a `timedelta` or a `VariableInterval`, received {expected_name}",
+            ):
+                DeadlineAlert(
+                    reference=DeadlineReference.DAGRUN_QUEUED_AT,
+                    interval=test_interval,
+                    callback=TEST_DEADLINE_CALLBACK,
+                )
 
     @pytest.mark.parametrize(
-        "callback1_args, callback2_args, should_equal",
+        ("test_interval", "expected"),
         [
-            pytest.param(
-                (TEST_CALLBACK_PATH, TEST_CALLBACK_KWARGS),
-                (TEST_CALLBACK_PATH, TEST_CALLBACK_KWARGS),
-                True,
-                id="identical",
-            ),
-            pytest.param(
-                (TEST_CALLBACK_PATH, TEST_CALLBACK_KWARGS),
-                (UNIMPORTABLE_DOT_PATH, TEST_CALLBACK_KWARGS),
-                False,
-                id="different_path",
-            ),
-            pytest.param(
-                (TEST_CALLBACK_PATH, TEST_CALLBACK_KWARGS),
-                (TEST_CALLBACK_PATH, {"other": "kwargs"}),
-                False,
-                id="different_kwargs",
-            ),
-            pytest.param((TEST_CALLBACK_PATH, None), (TEST_CALLBACK_PATH, None), True, id="both_no_kwargs"),
+            pytest.param(3600, timedelta(seconds=3600), id="positive_int"),
+            pytest.param(-5, timedelta(seconds=-5), id="negative_int"),
+            pytest.param(0, timedelta(0), id="zero"),
+            pytest.param(0.1, timedelta(seconds=0.1), id="float"),
         ],
     )
-    def test_callback_equality(self, callback1_args, callback2_args, should_equal):
-        callback1 = AsyncCallback(*callback1_args)
-        callback2 = AsyncCallback(*callback2_args)
-        assert (callback1 == callback2) == should_equal
+    def test_deadline_init_number_interval_is_deprecated_not_rejected(self, test_interval, expected):
+        """A bare number was never a documented interval type, but it parses today, so it is warned about."""
+        with pytest.warns(
+            RemovedInAirflow4Warning, match="Passing a number as a deadline interval is deprecated"
+        ):
+            alert = DeadlineAlert(
+                reference=DeadlineReference.DAGRUN_QUEUED_AT,
+                interval=test_interval,
+                callback=TEST_DEADLINE_CALLBACK,
+            )
+
+        assert alert.interval == expected
+        assert type(alert.interval) is timedelta
+
+    def test_deadline_init_normalizes_timedelta_subclass(self):
+        """``pendulum.duration()`` has no serializer of its own, so it is flattened to a ``timedelta``.
+
+        Without this it passes the isinstance check and then fails much later in serde, which
+        dispatches on qualified class name and registers only ``datetime.timedelta``.
+        """
+        alert = DeadlineAlert(
+            reference=DeadlineReference.DAGRUN_QUEUED_AT,
+            interval=pendulum.duration(hours=1),
+            callback=TEST_DEADLINE_CALLBACK,
+        )
+
+        assert alert.interval == timedelta(hours=1)
+        assert type(alert.interval) is timedelta
+
+
+class TestVariableInterval:
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("3", timedelta(seconds=3)),
+            ("10", timedelta(seconds=10)),
+            ("05", timedelta(seconds=5)),
+            ("0", timedelta(0)),
+            ("-5", timedelta(seconds=-5)),
+        ],
+    )
+    def test_resolve_valid(self, mocker, value, expected):
+        mocker.patch.object(Variable, "get", return_value=value)
+
+        interval = VariableInterval(key="test_interval")
+
+        with pytest.warns(DeprecationWarning, match="VariableInterval.resolve"):
+            assert interval.resolve() == expected
 
     @pytest.mark.parametrize(
-        "callback_class, args1, args2, should_be_same_hash",
+        ("value", "raise_runtime", "match"),
         [
-            pytest.param(
-                AsyncCallback,
-                (TEST_CALLBACK_PATH, TEST_CALLBACK_KWARGS),
-                (TEST_CALLBACK_PATH, TEST_CALLBACK_KWARGS),
-                True,
-                id="async_identical",
-            ),
-            pytest.param(
-                SyncCallback,
-                (TEST_CALLBACK_PATH, TEST_CALLBACK_KWARGS),
-                (TEST_CALLBACK_PATH, TEST_CALLBACK_KWARGS),
-                True,
-                id="sync_identical",
-            ),
-            pytest.param(
-                AsyncCallback,
-                (TEST_CALLBACK_PATH, TEST_CALLBACK_KWARGS),
-                (UNIMPORTABLE_DOT_PATH, TEST_CALLBACK_KWARGS),
-                False,
-                id="async_different_path",
-            ),
-            pytest.param(
-                SyncCallback,
-                (TEST_CALLBACK_PATH, TEST_CALLBACK_KWARGS),
-                (TEST_CALLBACK_PATH, {"other": "kwargs"}),
-                False,
-                id="sync_different_kwargs",
-            ),
-            pytest.param(
-                AsyncCallback,
-                (TEST_CALLBACK_PATH, None),
-                (TEST_CALLBACK_PATH, None),
-                True,
-                id="async_no_kwargs",
-            ),
+            (None, True, "not found"),
+            ("abc", False, "must be an integer"),
+            ("", False, "must be an integer"),
         ],
     )
-    def test_callback_hash_and_set_behavior(self, callback_class, args1, args2, should_be_same_hash):
-        callback1 = callback_class(*args1)
-        callback2 = callback_class(*args2)
-        assert (hash(callback1) == hash(callback2)) == should_be_same_hash
+    def test_resolve_invalid(self, mocker, value, raise_runtime, match):
+        if raise_runtime:
+            mock_err = mock.Mock()
+            mock_err.error.value = "MISSING"
+            mock_err.detail = "missing"
 
+            mocker.patch.object(
+                Variable,
+                "get",
+                side_effect=AirflowRuntimeError(mock_err),
+            )
+        else:
+            mocker.patch.object(Variable, "get", return_value=value)
 
-class TestAsyncCallback:
-    @pytest.mark.parametrize(
-        "callback_callable, kwargs, expected_path",
-        [
-            pytest.param(
-                empty_async_callback_for_deadline_tests,
-                TEST_CALLBACK_KWARGS,
-                TEST_CALLBACK_PATH,
-                id="callable",
-            ),
-            pytest.param(TEST_CALLBACK_PATH, TEST_CALLBACK_KWARGS, TEST_CALLBACK_PATH, id="string_path"),
-            pytest.param(
-                UNIMPORTABLE_DOT_PATH, TEST_CALLBACK_KWARGS, UNIMPORTABLE_DOT_PATH, id="unimportable_path"
-            ),
-        ],
-    )
-    def test_init(self, callback_callable, kwargs, expected_path):
-        callback = AsyncCallback(callback_callable, kwargs=kwargs)
-        assert callback.path == expected_path
-        assert callback.kwargs == kwargs
-        assert isinstance(callback, Callback)
+        interval = VariableInterval(key="test_interval")
 
-    def test_init_error(self):
-        with pytest.raises(AttributeError, match="is not awaitable."):
-            AsyncCallback(empty_sync_callback_for_deadline_tests)
-
-    def test_serialize_deserialize(self):
-        callback = AsyncCallback(TEST_CALLBACK_PATH, kwargs=TEST_CALLBACK_KWARGS)
-        serialized = serialize(callback)
-        deserialized = cast("Callback", deserialize(serialized.copy()))
-        assert callback == deserialized
-
-
-class TestSyncCallback:
-    @pytest.mark.parametrize(
-        "callback_callable, executor",
-        [
-            pytest.param(empty_sync_callback_for_deadline_tests, "remote", id="with_executor"),
-            pytest.param(empty_sync_callback_for_deadline_tests, None, id="without_executor"),
-            pytest.param(qualname(empty_sync_callback_for_deadline_tests), None, id="importable_path"),
-            pytest.param(UNIMPORTABLE_DOT_PATH, None, id="unimportable_path"),
-        ],
-    )
-    def test_init(self, callback_callable, executor):
-        callback = SyncCallback(TEST_CALLBACK_PATH, kwargs=TEST_CALLBACK_KWARGS, executor=executor)
-
-        assert callback.path == TEST_CALLBACK_PATH
-        assert callback.kwargs == TEST_CALLBACK_KWARGS
-        assert callback.executor == executor
-        assert isinstance(callback, Callback)
-
-    def test_serialize_deserialize(self):
-        callback = SyncCallback(TEST_CALLBACK_PATH, kwargs=TEST_CALLBACK_KWARGS, executor="local")
-        serialized = serialize(callback)
-        deserialized = cast("Callback", deserialize(serialized.copy()))
-        assert callback == deserialized
-
-
-# While DeadlineReference lives in the SDK package, the unit tests to confirm it
-# works need database access so they live in the models/test_deadline.py module.
+        with pytest.warns(DeprecationWarning, match="VariableInterval.resolve"):
+            with pytest.raises(ValueError, match=match):
+                interval.resolve()

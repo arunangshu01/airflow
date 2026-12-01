@@ -29,8 +29,7 @@ from urllib.parse import unquote, urlsplit
 from google.api_core.gapic_v1.method import DEFAULT, _MethodDefault
 from google.cloud.devtools.cloudbuild_v1.types import Build, BuildTrigger, RepoSource
 
-from airflow.configuration import conf
-from airflow.exceptions import AirflowException
+from airflow.providers.common.compat.sdk import AirflowException, conf
 from airflow.providers.google.cloud.hooks.cloud_build import CloudBuildHook
 from airflow.providers.google.cloud.links.cloud_build import (
     CloudBuildLink,
@@ -48,7 +47,7 @@ from airflow.utils.helpers import exactly_one
 if TYPE_CHECKING:
     from google.api_core.retry import Retry
 
-    from airflow.utils.context import Context
+    from airflow.providers.common.compat.sdk import Context
 
 
 REGEX_REPO_PATH = re.compile(r"^/(?P<project_id>[^/]+)/(?P<repo_name>[^/]+)[\+/]*(?P<branch_name>[^:]+)?")
@@ -191,8 +190,6 @@ class CloudBuildCreateBuildOperator(GoogleCloudBaseOperator):
     ) -> None:
         super().__init__(**kwargs)
         self.build = build
-        # Not template fields to keep original value
-        self.build_raw = build
         self.project_id = project_id
         self.wait = wait
         self.retry = retry
@@ -206,12 +203,14 @@ class CloudBuildCreateBuildOperator(GoogleCloudBaseOperator):
 
     def prepare_template(self) -> None:
         # if no file is specified, skip
-        if not isinstance(self.build_raw, str):
+        if not isinstance(self.build, str):
             return
-        with open(self.build_raw) as file:
-            if self.build_raw.endswith((".yaml", ".yml")):
+        # Keep the path in a local: the branches below replace self.build with a dict.
+        build_path = self.build
+        with open(build_path) as file:
+            if build_path.endswith((".yaml", ".yml")):
                 self.build = yaml.safe_load(file.read())
-            if self.build_raw.endswith(".json"):
+            if build_path.endswith(".json"):
                 self.build = json.loads(file.read())
 
     @property

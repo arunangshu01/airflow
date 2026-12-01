@@ -16,13 +16,17 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { Heading, VStack, HStack, Spinner, Center, Text } from "@chakra-ui/react";
-import React, { useState } from "react";
+import { useState } from "react";
+
+import { Center, HStack, Spinner, Text, VStack } from "@chakra-ui/react";
 import { useTranslation } from "react-i18next";
 
 import { useDagServiceGetDag } from "openapi/queries";
-import { Dialog, Tooltip } from "src/components/ui";
-import { RadioCardItem, RadioCardRoot } from "src/components/ui/RadioCard";
+
+import { Modal, Tooltip, RadioCardItem, RadioCardRoot } from "src/system-components";
+
+import { useTrigger } from "src/queries/useTrigger";
+import { isOneOf } from "src/utils";
 
 import RunBackfillForm from "../DagActions/RunBackfillForm";
 import TriggerDAGForm from "./TriggerDAGForm";
@@ -32,26 +36,29 @@ enum RunMode {
   SINGLE = "single",
 }
 
+const isRunMode = isOneOf(Object.values(RunMode));
+
 type TriggerDAGModalProps = {
   readonly dagDisplayName: string;
   readonly dagId: string;
-  readonly isPaused: boolean;
   readonly onClose: () => void;
   readonly open: boolean;
+  readonly prefillConfig?:
+    | {
+        conf: Record<string, unknown> | undefined;
+        logicalDate: string | undefined;
+        runId: string;
+      }
+    | undefined;
 };
 
-const TriggerDAGModal: React.FC<TriggerDAGModalProps> = ({
-  dagDisplayName,
-  dagId,
-  isPaused,
-  onClose,
-  open,
-}) => {
+const TriggerDAGModal = ({ dagDisplayName, dagId, onClose, open, prefillConfig }: TriggerDAGModalProps) => {
   const { t: translate } = useTranslation("components");
   const [runMode, setRunMode] = useState<RunMode>(RunMode.SINGLE);
   const {
     data: dag,
     isError,
+    isFetching,
     isLoading,
   } = useDagServiceGetDag(
     {
@@ -60,83 +67,97 @@ const TriggerDAGModal: React.FC<TriggerDAGModalProps> = ({
     undefined,
     {
       enabled: open,
+      // The paused state decides whether a drain is requested, so it must not come from a stale cache.
+      staleTime: 0,
     },
   );
 
+  const isBackfillable = dag?.is_backfillable ?? false;
+  const isPaused = dag?.is_paused ?? false;
   const hasSchedule = dag?.timetable_summary !== null;
+  const isPartitioned = dag ? dag.timetable_partitioned : false;
+  const { error, isPending, resetError, triggerDagRun } = useTrigger({ dagId, onSuccessConfirm: onClose });
   const maxDisplayLength = 59; // hard-coded length to prevent dag name overflowing the modal
   const nameOverflowing = dagDisplayName.length > maxDisplayLength;
 
   return (
-    <Dialog.Root lazyMount onOpenChange={onClose} open={open} size="xl" unmountOnExit>
-      <Dialog.Content backdrop>
-        <Dialog.Header paddingBottom={0}>
-          <VStack align="start" gap={2} width="100%" wordBreak="break-all">
-            <Heading size="xl">
-              {runMode === RunMode.SINGLE ? translate("triggerDag.title") : translate("backfill.title")} -{" "}
-              {nameOverflowing ? <br /> : undefined} {dagDisplayName}
-            </Heading>
+    <Modal
+      lazyMount
+      onOpenChange={onClose}
+      open={open}
+      title={
+        <>
+          {runMode === RunMode.SINGLE ? translate("triggerDag.title") : translate("backfill.title")} -{" "}
+          {nameOverflowing ? <br /> : undefined} {dagDisplayName}
+        </>
+      }
+      unmountOnExit
+    >
+      {isLoading ? (
+        <Center py={6}>
+          <VStack>
+            <Spinner size="lg" />
+            <Text mt={2}>{translate("triggerDag.loading")}</Text>
           </VStack>
-        </Dialog.Header>
-
-        <Dialog.CloseTrigger />
-
-        <Dialog.Body>
-          {isLoading ? (
-            <Center py={6}>
-              <VStack>
-                <Spinner size="lg" />
-                <Text mt={2}>{translate("triggerDag.loading")}</Text>
-              </VStack>
-            </Center>
-          ) : isError ? (
-            <Center py={6}>
-              <Text color="red.500">{translate("triggerDag.loadingFailed")}</Text>
-            </Center>
-          ) : (
-            <>
-              {dag ? (
-                <RadioCardRoot
-                  my={4}
-                  onChange={(event) => {
-                    setRunMode((event.target as HTMLInputElement).value as RunMode);
-                  }}
-                  value={runMode}
-                >
-                  <HStack align="stretch">
-                    <RadioCardItem
-                      description={translate("triggerDag.selectDescription")}
-                      label={translate("triggerDag.selectLabel")}
-                      value={RunMode.SINGLE}
-                    />
-                    <Tooltip content={translate("backfill.tooltip")} disabled={hasSchedule}>
-                      <RadioCardItem
-                        description={translate("backfill.selectDescription")}
-                        disabled={!hasSchedule}
-                        label={translate("backfill.selectLabel")}
-                        value={RunMode.BACKFILL}
-                      />
-                    </Tooltip>
-                  </HStack>
-                </RadioCardRoot>
-              ) : undefined}
-
-              {runMode === RunMode.SINGLE ? (
-                <TriggerDAGForm
-                  dagDisplayName={dagDisplayName}
-                  dagId={dagId}
-                  isPaused={isPaused}
-                  onClose={onClose}
-                  open={open}
+        </Center>
+      ) : isError ? (
+        <Center py={6}>
+          <Text color="fg.error">{translate("triggerDag.loadingFailed")}</Text>
+        </Center>
+      ) : (
+        <>
+          {dag ? (
+            <RadioCardRoot
+              my={4}
+              onValueChange={(details) => {
+                if (isRunMode(details.value)) {
+                  setRunMode(details.value);
+                }
+              }}
+              value={runMode}
+            >
+              <HStack align="stretch">
+                <RadioCardItem
+                  description={translate("triggerDag.selectDescription")}
+                  label={translate("triggerDag.selectLabel")}
+                  value={RunMode.SINGLE}
                 />
-              ) : (
-                hasSchedule && dag && <RunBackfillForm dag={dag} onClose={onClose} />
-              )}
-            </>
+                <Tooltip
+                  content={translate("backfill.scheduleNotBackfillable")}
+                  disabled={isBackfillable}
+                  portalled
+                >
+                  <RadioCardItem
+                    description={translate("backfill.selectDescription")}
+                    disabled={!isBackfillable}
+                    label={translate("backfill.selectLabel")}
+                    value={RunMode.BACKFILL}
+                  />
+                </Tooltip>
+              </HStack>
+            </RadioCardRoot>
+          ) : undefined}
+
+          {runMode === RunMode.SINGLE ? (
+            <TriggerDAGForm
+              dagId={dagId}
+              disabled={isFetching}
+              error={error}
+              hasSchedule={hasSchedule}
+              isPartitioned={isPartitioned}
+              isPaused={isPaused}
+              isPending={isPending}
+              onPausedDagActionChange={Boolean(error) ? resetError : undefined}
+              onSubmitTrigger={triggerDagRun}
+              open={open}
+              prefillConfig={prefillConfig}
+            />
+          ) : (
+            isBackfillable && dag && <RunBackfillForm dag={dag} disabled={isFetching} onClose={onClose} />
           )}
-        </Dialog.Body>
-      </Dialog.Content>
-    </Dialog.Root>
+        </>
+      )}
+    </Modal>
   );
 };
 

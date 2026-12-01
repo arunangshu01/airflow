@@ -16,214 +16,46 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { createListCollection } from "@chakra-ui/react";
 import { useQuery } from "@tanstack/react-query";
-import ELK, { type ElkNode, type ElkExtendedEdge, type ElkShape } from "elkjs";
-import type { TFunction } from "i18next";
+import type { ElkNode } from "elkjs";
+import ElkConstructor, { type ELK } from "elkjs/lib/elk-api.js";
 
-import type { EdgeResponse, NodeResponse, StructureDataResponse } from "openapi/requests/types.gen";
+import type { NodeResponse, StructureDataResponse } from "openapi/requests/types.gen";
 
+import type { Direction } from "./DirectionDropdown";
+import { generateElkGraph } from "./elkGraphUtils";
 import { flattenGraph, formatFlowEdges } from "./reactflowUtils";
 
-export type Direction = "DOWN" | "LEFT" | "RIGHT" | "UP";
-export const directionOptions = (translate: TFunction) =>
-  createListCollection({
-    items: [
-      { label: translate("graph.directionRight"), value: "RIGHT" as Direction },
-      { label: translate("graph.directionLeft"), value: "LEFT" as Direction },
-      { label: translate("graph.directionUp"), value: "UP" as Direction },
-      { label: translate("graph.directionDown"), value: "DOWN" as Direction },
-    ],
-  });
+// The layout engine (~1.4 MB) loads the first time a graph is laid out, not with every page that can show one.
+let elkPromise: Promise<ELK> | undefined;
 
-type EdgeLabel = {
-  height: number;
-  id: string;
-  text: string;
-  width: number;
+const getElk = () => {
+  elkPromise ??= import("elkjs/lib/elk-worker.min.js?raw")
+    .then(({ default: elkWorkerSource }) => {
+      // ?raw imports the file content as a plain string without any transformation.
+      // We create a blob: URL from it so the Worker is always same-origin to the
+      // page — avoiding the cross-origin SecurityError that occurs in Airflow's dev
+      // setup where Vite (5173) and Flask (28080) run on different ports, and all
+      // URL-based worker approaches (?worker, ?worker&inline, new URL()) resolve to
+      // the Vite origin which browsers reject for Workers.
+      // `type: "classic"` preserves the original CJS environment detection in elk-worker: as a classic script
+      // `typeof module === "undefined"`, so the worker sets self.onmessage rather than exporting a FakeWorker.
+      const elkWorkerBlobUrl = URL.createObjectURL(
+        new Blob([elkWorkerSource], { type: "application/javascript" }),
+      );
+
+      return new ElkConstructor({ workerFactory: () => new Worker(elkWorkerBlobUrl, { type: "classic" }) });
+    })
+    .catch((error: unknown) => {
+      // Retry on the next layout if the chunk failed to load, rather than keeping the rejection.
+      elkPromise = undefined;
+      throw error;
+    });
+
+  return elkPromise;
 };
-
-type FormattedNode = {
-  assetCondition?: NodeResponse["asset_condition_type"];
-  childCount?: number;
-  edges?: Array<FormattedEdge>;
-  isGroup: boolean;
-  isMapped?: boolean;
-  isOpen?: boolean;
-  setupTeardownType?: NodeResponse["setup_teardown_type"];
-} & ElkShape &
-  NodeResponse;
-
-type FormattedEdge = {
-  id: string;
-  isSetupTeardown?: boolean;
-  labels?: Array<EdgeLabel>;
-  parentNode?: string;
-} & ElkExtendedEdge;
 
 export type LayoutNode = ElkNode & NodeResponse;
-
-// Take text and font to calculate how long each node should be
-const getTextWidth = (text: string, font: string) => {
-  const context = document.createElement("canvas").getContext("2d");
-
-  if (context) {
-    context.font = font;
-    const metrics = context.measureText(text);
-
-    return metrics.width > 200 ? metrics.width : 200;
-  }
-
-  const length = text.length * 9;
-
-  return length > 200 ? length : 200;
-};
-
-const formatElkEdge = (edge: EdgeResponse, font: string, node?: NodeResponse): FormattedEdge => ({
-  id: `${edge.source_id}-${edge.target_id}`,
-  isSetupTeardown: edge.is_setup_teardown === null ? undefined : edge.is_setup_teardown,
-  // isSourceAsset: e.isSourceAsset,
-  labels:
-    edge.label === undefined || edge.label === null
-      ? []
-      : [
-          {
-            height: 16,
-            id: edge.label,
-            text: edge.label,
-            width: getTextWidth(edge.label, font),
-          },
-        ],
-  parentNode: node?.id,
-  sources: [edge.source_id],
-  targets: [edge.target_id],
-});
-
-const getNestedChildIds = (children: Array<NodeResponse>) => {
-  let childIds: Array<string> = [];
-
-  children.forEach((child) => {
-    childIds.push(child.id);
-    if (child.children) {
-      const nestedChildIds = getNestedChildIds(child.children);
-
-      childIds = [...childIds, ...nestedChildIds];
-    }
-  });
-
-  return childIds;
-};
-
-type GenerateElkProps = {
-  direction: Direction;
-  edges: Array<EdgeResponse>;
-  font: string;
-  nodes: Array<NodeResponse>;
-  openGroupIds?: Array<string>;
-};
-
-const generateElkGraph = ({
-  direction,
-  edges: unformattedEdges,
-  font,
-  nodes,
-  openGroupIds,
-}: GenerateElkProps): ElkNode => {
-  const closedGroupIds: Array<string> = [];
-  let filteredEdges = unformattedEdges;
-
-  const formatChildNode = (node: NodeResponse): FormattedNode => {
-    const isOpen = openGroupIds?.includes(node.id);
-
-    const childCount = node.children?.filter((child) => child.type !== "join").length ?? 0;
-    const childIds =
-      node.children === null || node.children === undefined ? [] : getNestedChildIds(node.children);
-
-    if (isOpen && node.children !== null && node.children !== undefined) {
-      return {
-        ...node,
-        childCount,
-        children: node.children.map(formatChildNode),
-        edges: filteredEdges
-          .filter((edge) => {
-            if (childIds.includes(edge.source_id) && childIds.includes(edge.target_id)) {
-              // Remove edge from array when we add it here
-              filteredEdges = filteredEdges.filter(
-                (fe) => !(fe.source_id === edge.source_id && fe.target_id === edge.target_id),
-              );
-
-              return true;
-            }
-
-            return false;
-          })
-          .map((edge) => formatElkEdge(edge, font, node)),
-        id: node.id,
-        isGroup: true,
-        isOpen,
-        label: node.label,
-        layoutOptions: {
-          "elk.padding": "[top=80,left=15,bottom=15,right=15]",
-        },
-      };
-    }
-
-    if (!Boolean(isOpen) && node.children !== undefined) {
-      filteredEdges = filteredEdges
-        // Filter out internal group edges
-        .filter((fe) => !(childIds.includes(fe.source_id) && childIds.includes(fe.target_id)))
-        // For external group edges, point to the group itself instead of a child node
-        .map((fe) => ({
-          ...fe,
-          source_id: childIds.includes(fe.source_id) ? node.id : fe.source_id,
-          target_id: childIds.includes(fe.target_id) ? node.id : fe.target_id,
-        }));
-      closedGroupIds.push(node.id);
-    }
-
-    const label = `${node.label}${node.is_mapped ? "[1000]" : ""}${node.children ? ` + ${node.children.length} tasks` : ""}`;
-    let width = getTextWidth(label, font);
-    let height = 80;
-
-    if (node.type === "join") {
-      width = 10;
-      height = 10;
-    } else if (node.type === "asset-condition") {
-      width = 30;
-      height = 30;
-    }
-
-    return {
-      assetCondition: node.asset_condition_type,
-      childCount,
-      height,
-      id: node.id,
-      isGroup: Boolean(node.children),
-      isMapped: node.is_mapped === null ? undefined : node.is_mapped,
-      label: node.label,
-      operator: node.operator,
-      setupTeardownType: node.setup_teardown_type,
-      type: node.type,
-      width,
-    };
-  };
-
-  const children = nodes.map(formatChildNode);
-
-  const edges = filteredEdges.map((fe) => formatElkEdge(fe, font));
-
-  return {
-    children: children as Array<ElkNode>,
-    edges,
-    id: "root",
-    layoutOptions: {
-      "elk.core.options.EdgeLabelPlacement": "CENTER",
-      "elk.direction": direction,
-      hierarchyHandling: "INCLUDE_CHILDREN",
-      "spacing.edgeLabel": "10.0",
-    },
-  };
-};
 
 type LayoutProps = {
   direction: Direction;
@@ -241,7 +73,6 @@ export const useGraphLayout = ({
   useQuery({
     queryFn: async () => {
       const font = `bold 18px ${globalThis.getComputedStyle(document.body).fontFamily}`;
-      const elk = new ELK();
 
       // 1. Format graph data to pass for elk to process
       const graph = generateElkGraph({
@@ -253,6 +84,7 @@ export const useGraphLayout = ({
       });
 
       // 2. use elk to generate the size and position of nodes and edges
+      const elk = await getElk();
       const data = (await elk.layout(graph)) as LayoutNode;
 
       // 3. Flatten the nodes and edges for xyflow to actually render the graph
@@ -260,10 +92,18 @@ export const useGraphLayout = ({
         children: (data.children ?? []) as Array<LayoutNode>,
       });
 
-      // merge & dedupe edges
-      const flatEdges = [...(data.edges ?? []), ...flattenedData.edges].filter(
-        (value, index, self) => index === self.findIndex((edge) => edge.id === value.id),
-      );
+      // merge & dedupe edges — O(n) via Map (first occurrence wins) rather than
+      // O(n²) findIndex. Root-level edges from ELK come first; child edges from
+      // flattenedData are skipped when the same id is already present.
+      const seenEdgeIds = new Set<string>();
+      const flatEdges = [...(data.edges ?? []), ...flattenedData.edges].filter((edge) => {
+        if (seenEdgeIds.has(edge.id)) {
+          return false;
+        }
+        seenEdgeIds.add(edge.id);
+
+        return true;
+      });
 
       const formattedEdges = formatFlowEdges({ edges: flatEdges });
 

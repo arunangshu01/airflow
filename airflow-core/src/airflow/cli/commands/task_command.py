@@ -23,37 +23,50 @@ import importlib
 import json
 import logging
 import os
+import re
 import textwrap
 from contextlib import redirect_stdout
 from typing import TYPE_CHECKING, Protocol, cast
 
+import uuid6
+from sqlalchemy import select
+
 from airflow import settings
 from airflow._shared.timezones import timezone
 from airflow.cli.simple_table import AirflowConsole
-from airflow.cli.utils import fetch_dag_run_from_run_id_or_logical_date_string
-from airflow.exceptions import AirflowConfigException, DagRunNotFound, TaskInstanceNotFound
+from airflow.cli.utils import deprecated_for_airflowctl, fetch_dag_run_from_run_id_or_logical_date_string
+from airflow.exceptions import AirflowConfigException, DagRunNotFound, NotMapped, TaskInstanceNotFound
 from airflow.models import TaskInstance
-from airflow.models.dag import DAG as SchedulerDAG, _get_or_create_dagrun
 from airflow.models.dag_version import DagVersion
-from airflow.models.dagrun import DagRun
+from airflow.models.dagbag import DBDagBag
+from airflow.models.dagrun import DagRun, get_or_create_dagrun
+from airflow.models.dynamic_region import SENTINEL_REGION_ID, DynamicRegion
+from airflow.models.expandinput import NotFullyPopulated
+from airflow.models.serialized_dag import SerializedDagModel
+from airflow.models.task_coordinates import (
+    TaskCoordinateResolver,
+    enclosing_loop,
+    mapped_region_expression,
+    public_map_index_expression,
+)
 from airflow.sdk.definitions.dag import DAG, _run_task
 from airflow.sdk.definitions.param import ParamsDict
-from airflow.sdk.execution_time.secrets_masker import RedactedIO
-from airflow.serialization.serialized_objects import SerializedDAG
+from airflow.serialization.definitions.dag import SerializedDAG
+from airflow.serialization.serialized_objects import DagSerialization
 from airflow.ti_deps.dep_context import DepContext
 from airflow.ti_deps.dependencies_deps import SCHEDULER_QUEUED_DEPS
 from airflow.utils import cli as cli_utils
 from airflow.utils.cli import (
-    get_dag,
-    get_dag_by_file_location,
+    get_bagged_dag,
     get_dags,
+    get_db_dag,
     suppress_logs_and_warning,
 )
+from airflow.utils.helpers import ask_yesno
 from airflow.utils.platform import getuser
 from airflow.utils.providers_configuration_loader import providers_configuration_loaded
 from airflow.utils.session import NEW_SESSION, create_session, provide_session
 from airflow.utils.state import DagRunState, State
-from airflow.utils.task_instance_session import set_current_task_instance_session
 from airflow.utils.types import DagRunTriggeredByType, DagRunType
 
 if TYPE_CHECKING:
@@ -61,7 +74,10 @@ if TYPE_CHECKING:
 
     from sqlalchemy.orm.session import Session
 
-    from airflow.sdk.types import Operator
+    from airflow.dag_processing.dagbag import BaggedDAG
+    from airflow.sdk import Context
+    from airflow.sdk.types import Operator as SdkOperator
+    from airflow.serialization.definitions.mappedoperator import Operator
 
     CreateIfNecessary = Literal[False, "db", "memory"]
 
@@ -80,7 +96,7 @@ def _generate_temporary_run_id() -> str:
 
 def _get_dag_run(
     *,
-    dag: DAG,
+    dag: SerializedDAG,
     create_if_necessary: CreateIfNecessary,
     logical_date_or_run_id: str | None = None,
     session: Session | None = None,
@@ -107,7 +123,7 @@ def _get_dag_run(
         dag_run, logical_date = fetch_dag_run_from_run_id_or_logical_date_string(
             dag_id=dag.dag_id,
             value=logical_date_or_run_id,
-            session=session,
+            session=cast("Session", session),
         )
         if dag_run is not None:
             return dag_run, False
@@ -142,16 +158,15 @@ def _get_dag_run(
         )
         return dag_run, True
     if create_if_necessary == "db":
-        scheduler_dag = SerializedDAG.deserialize_dag(SerializedDAG.serialize_dag(dag))  # type: ignore[arg-type]
-        dag_run = _get_or_create_dagrun(
-            dag=scheduler_dag,
+        dag_run = get_or_create_dagrun(
+            dag=dag,
             run_id=_generate_temporary_run_id(),
             logical_date=dag_run_logical_date,
             data_interval=data_interval,
             run_after=run_after,
             triggered_by=DagRunTriggeredByType.CLI,
             triggering_user_name=user,
-            session=session,
+            session=cast("Session", session),
             start_date=logical_date or run_after,
             conf=None,
         )
@@ -181,6 +196,8 @@ def _get_ti(
 
     if not logical_date_or_run_id and not create_if_necessary:
         raise ValueError("Must provide `logical_date_or_run_id` if not `create_if_necessary`.")
+    if enclosing_loop(task) is not None:
+        raise ValueError("A loop task requires an explicit region scope")
     if task.get_needs_expansion():
         if map_index < 0:
             raise RuntimeError("No map_index passed to mapped task")
@@ -193,7 +210,13 @@ def _get_ti(
         session=session,
     )
 
-    ti_or_none = dag_run.get_task_instance(task.task_id, map_index=map_index, session=session)
+    producers = TaskCoordinateResolver(DBDagBag(), session).resolve(
+        dag_id=dag_run.dag_id,
+        run_id=dag_run.run_id,
+        task_id=task.task_id,
+        map_indexes=map_index,
+    )
+    ti_or_none = producers[0] if producers else None
     ti: TaskInstance
     if ti_or_none is None:
         if not create_if_necessary:
@@ -201,34 +224,116 @@ def _get_ti(
                 f"TaskInstance for {dag.dag_id}, {task.task_id}, map={map_index} with "
                 f"run_id or logical_date of {logical_date_or_run_id!r} not found"
             )
-        # TODO: Validate map_index is in range?
+        if map_index >= 0:
+            try:
+                total = task.get_parse_time_mapped_ti_count()
+                if map_index >= total:
+                    raise RuntimeError(
+                        f"map_index {map_index} is out of range. "
+                        f"Task '{task.task_id}' has {total} mapped instance(s) [0..{total - 1}]."
+                    )
+            except NotFullyPopulated:
+                pass  # Dynamic mapping — cannot validate at parse time
+            except NotMapped:
+                raise RuntimeError(f"Task '{task.task_id}' is not mapped; map_index must be -1.")
         dag_version = DagVersion.get_latest_version(dag.dag_id, session=session)
         if not dag_version:
             # TODO: Remove this once DagVersion.get_latest_version is guaranteed to return a DagVersion/raise
             raise ValueError(
                 f"Cannot create TaskInstance for {dag.dag_id} because the Dag is not serialized."
             )
-        ti = TaskInstance(task, run_id=dag_run.run_id, map_index=map_index, dag_version_id=dag_version.id)
+        region_id = SENTINEL_REGION_ID
+        if map_index >= 0:
+            existing_region_id = session.scalar(
+                select(DynamicRegion.id)
+                .where(
+                    DynamicRegion.dag_id == dag.dag_id,
+                    DynamicRegion.run_id == dag_run.run_id,
+                    DynamicRegion.node_id == task.task_id,
+                )
+                .order_by(DynamicRegion.id.desc())
+                .limit(1)
+            )
+            has_legacy_instances = existing_region_id is None and session.scalar(
+                select(
+                    select(TaskInstance.id)
+                    .where(
+                        TaskInstance.working_set.is_(True),
+                        TaskInstance.dag_id == dag.dag_id,
+                        TaskInstance.run_id == dag_run.run_id,
+                        TaskInstance.task_id == task.task_id,
+                    )
+                    .exists()
+                )
+            )
+            if existing_region_id is not None:
+                region_id = existing_region_id
+            elif not has_legacy_instances:
+                if dag_run in session:
+                    region_id = DynamicRegion.get_or_create(
+                        dag_id=dag.dag_id, run_id=dag_run.run_id, node_id=task.task_id, session=session
+                    ).id
+                else:
+                    region_id = uuid6.uuid7()
+        ti = TaskInstance(
+            task,
+            run_id=dag_run.run_id,
+            region_id=region_id,
+            region_index=map_index,
+            dag_version_id=dag_version.id,
+        )
         if dag_run in session:
             session.add(ti)
         ti.dag_run = dag_run
     else:
         ti = ti_or_none
-    ti.refresh_from_task(task, pool_override=pool)
 
     # we do refresh_from_task so that if TI has come back via RPC, we ensure that ti.task
     # is the original task object and not the result of the round trip
     ti.refresh_from_task(task, pool_override=pool)
 
     ti.dag_model  # we must ensure dag model is loaded eagerly for bundle info
+    # eagerly load consumed_asset_events for template rendering (needed for triggering_asset_events context)
+    if ti.dag_run is not None:
+        _ = ti.dag_run.consumed_asset_events
 
     return ti, dr_created
+
+
+def _get_template_context(ti: TaskInstance, task: SdkOperator) -> Context:
+    from airflow.api_fastapi.execution_api.datamodels.taskinstance import (
+        DagRun,
+        TaskInstance,
+        TIRunContext,
+        task_instance_to_runtime,
+    )
+    from airflow.sdk.execution_time.task_runner import RuntimeTaskInstance
+
+    runtime_ti = RuntimeTaskInstance.model_construct(
+        **task_instance_to_runtime(
+            ti,
+            model=TaskInstance,
+            map_index=ti.region_index
+            if ti.region_id == SENTINEL_REGION_ID or task.get_needs_expansion()
+            else -1,
+        ).model_dump(exclude_unset=True),
+        task=task,
+        _ti_context_from_server=TIRunContext(
+            dag_run=DagRun.model_validate(ti.dag_run, from_attributes=True),
+            max_tries=ti.max_tries,
+            variables=[],
+            connections=[],
+            xcom_keys_to_clear=[],
+        ),
+    )
+    return runtime_ti.get_template_context()
 
 
 class TaskCommandMarker:
     """Marker for listener hooks, to properly detect from which component they are called."""
 
 
+@deprecated_for_airflowctl("airflowctl tasks failed-deps")
 @cli_utils.action_cli(check_db=False)
 @providers_configuration_loaded
 def task_failed_deps(args) -> None:
@@ -244,8 +349,7 @@ def task_failed_deps(args) -> None:
     Trigger Rule: Task's trigger rule 'all_success' requires all upstream tasks
     to have succeeded, but found 1 non-success(es).
     """
-    dag = get_dag(args.bundle_name, args.dag_id)
-    task = dag.get_task(task_id=args.task_id)
+    task = get_db_dag(args.bundle_name, args.dag_id).get_task(task_id=args.task_id)
     ti, _ = _get_ti(task, args.map_index, logical_date_or_run_id=args.logical_date_or_run_id)
     dep_context = DepContext(deps=SCHEDULER_QUEUED_DEPS)
     failed_deps = list(ti.get_failed_dep_statuses(dep_context=dep_context))
@@ -258,6 +362,7 @@ def task_failed_deps(args) -> None:
         print("Task instance dependencies are all met.")
 
 
+@deprecated_for_airflowctl("airflowctl tasks state")
 @cli_utils.action_cli(check_db=False)
 @suppress_logs_and_warning
 @providers_configuration_loaded
@@ -268,18 +373,20 @@ def task_state(args) -> None:
     >>> airflow tasks state tutorial sleep 2015-01-01
     success
     """
-    dag = get_dag(args.bundle_name, args.dag_id, from_db=True)
+    if not (dag := SerializedDagModel.get_dag(args.dag_id)):
+        raise SystemExit(f"Can not find dag {args.dag_id!r}")
     task = dag.get_task(task_id=args.task_id)
     ti, _ = _get_ti(task, args.map_index, logical_date_or_run_id=args.logical_date_or_run_id)
     print(ti.state)
 
 
+@deprecated_for_airflowctl("airflowctl tasks list")
 @cli_utils.action_cli(check_db=False)
 @suppress_logs_and_warning
 @providers_configuration_loaded
-def task_list(args, dag: DAG | None = None) -> None:
+def task_list(args, dag: BaggedDAG | None = None) -> None:
     """List the tasks within a DAG at the command line."""
-    dag = dag or get_dag(args.bundle_name, args.dag_id)
+    dag = dag or get_bagged_dag(args.bundle_name, args.dag_id, allow_lang_sdk_dag=True)
     tasks = sorted(t.task_id for t in dag.tasks)
     print("\n".join(tasks))
 
@@ -321,11 +428,12 @@ def _guess_debugger() -> _SupportedDebugger:
     raise exc
 
 
+@deprecated_for_airflowctl("airflowctl tasks states-for-dag-run")
 @cli_utils.action_cli(check_db=False)
 @suppress_logs_and_warning
 @providers_configuration_loaded
 @provide_session
-def task_states_for_dag_run(args, session: Session = NEW_SESSION) -> None:
+def task_states_for_dag_run(args, *, session: Session = NEW_SESSION) -> None:
     """Get the status of all task instances in a DagRun."""
     dag_run, _ = fetch_dag_run_from_run_id_or_logical_date_string(
         dag_id=args.dag_id,
@@ -339,22 +447,42 @@ def task_states_for_dag_run(args, session: Session = NEW_SESSION) -> None:
             "not found"
         )
 
-    has_mapped_instances = any(ti.map_index >= 0 for ti in dag_run.task_instances)
+    rows = session.execute(
+        select(
+            TaskInstance,
+            public_map_index_expression(TaskInstance),
+            mapped_region_expression(TaskInstance),
+        ).where(
+            TaskInstance.working_set.is_(True),
+            TaskInstance.dag_id == dag_run.dag_id,
+            TaskInstance.run_id == dag_run.run_id,
+        )
+    ).all()
+    task_instances = [ti for ti, _, _ in rows]
+    map_indexes = {ti.id: map_index for ti, map_index, _ in rows}
+    has_mapped_instances = any(map_index >= 0 for map_index in map_indexes.values())
+    has_loop_instances = any(
+        ti.region_id != SENTINEL_REGION_ID and not in_own_region for ti, _, in_own_region in rows
+    )
 
     def format_task_instance(ti: TaskInstance) -> dict[str, str]:
         data = {
             "dag_id": ti.dag_id,
             "logical_date": dag_run.logical_date.isoformat() if dag_run.logical_date else "",
             "task_id": ti.task_id,
-            "state": ti.state,
+            "state": ti.state or "",
             "start_date": ti.start_date.isoformat() if ti.start_date else "",
             "end_date": ti.end_date.isoformat() if ti.end_date else "",
         }
         if has_mapped_instances:
-            data["map_index"] = str(ti.map_index) if ti.map_index >= 0 else ""
+            map_index = map_indexes[ti.id]
+            data["map_index"] = str(map_index) if map_index >= 0 else ""
+        if has_loop_instances:
+            data["region_id"] = str(ti.region_id)
+            data["region_index"] = str(ti.region_index)
         return data
 
-    AirflowConsole().print_as(data=dag_run.task_instances, output=args.output, mapper=format_task_instance)
+    AirflowConsole().print_as(data=task_instances, output=args.output, mapper=format_task_instance)
 
 
 @cli_utils.action_cli(check_db=False)
@@ -364,7 +492,9 @@ def task_test(args, dag: DAG | None = None) -> None:
     # airflow.task would redirect to a file, but here we want it to propagate
     # up to the normal airflow handler.
 
-    settings.MASK_SECRETS_IN_LOGS = True
+    from airflow.sdk._shared.secrets_masker import SecretsMasker
+
+    SecretsMasker.enable_log_masking()
 
     handlers = logging.getLogger("airflow.task").handlers
     already_has_stream_handler = False
@@ -378,25 +508,37 @@ def task_test(args, dag: DAG | None = None) -> None:
     env_vars = {"AIRFLOW_TEST_MODE": "True"}
     if args.env_vars:
         env_vars.update(args.env_vars)
-        os.environ.update(env_vars)
+    os.environ.update(env_vars)
 
-    dag = dag or get_dag(args.bundle_name, args.dag_id)
+    if dag:
+        sdk_dag = dag
+        scheduler_dag = DagSerialization.from_dict(DagSerialization.to_dict(dag))
+    else:
+        sdk_dag = get_bagged_dag(args.bundle_name, args.dag_id)
+        scheduler_dag = get_db_dag(args.bundle_name, args.dag_id)
 
-    task = dag.get_task(task_id=args.task_id)
+    sdk_task = sdk_dag.get_task(args.task_id)
+
     # Add CLI provided task_params to task.params
     if args.task_params:
         passed_in_params = json.loads(args.task_params)
-        task.params.update(passed_in_params)
+        sdk_task.params.update(passed_in_params)
 
-    if task.params and isinstance(task.params, ParamsDict):
-        task.params.validate()
+    if sdk_task.params and isinstance(sdk_task.params, ParamsDict):
+        sdk_task.params.validate()
 
     ti, dr_created = _get_ti(
-        task, args.map_index, logical_date_or_run_id=args.logical_date_or_run_id, create_if_necessary="db"
+        scheduler_dag.get_task(args.task_id),
+        args.map_index,
+        logical_date_or_run_id=args.logical_date_or_run_id,
+        create_if_necessary="db",
     )
     try:
+        # TODO: move bulk of this logic into the SDK: http://github.com/apache/airflow/issues/54658
+        from airflow.sdk._shared.secrets_masker import RedactedIO
+
         with redirect_stdout(RedactedIO()):
-            _run_task(ti=ti, run_triggerer=True)
+            _run_task(ti=ti, task=sdk_task, run_triggerer=True)
         if ti.state == State.FAILED and args.post_mortem:
             debugger = _guess_debugger()
             debugger.set_trace()
@@ -415,51 +557,87 @@ def task_test(args, dag: DAG | None = None) -> None:
 @providers_configuration_loaded
 def task_render(args, dag: DAG | None = None) -> None:
     """Render and displays templated fields for a given task."""
-    if not dag:
-        dag = get_dag(args.bundle_name, args.dag_id)
-    task = dag.get_task(task_id=args.task_id)
+    if dag:
+        sdk_dag = dag
+        scheduler_dag = DagSerialization.from_dict(DagSerialization.to_dict(dag))
+    else:
+        sdk_dag = get_bagged_dag(args.bundle_name, args.dag_id)
+        scheduler_dag = get_db_dag(args.bundle_name, args.dag_id)
     ti, _ = _get_ti(
-        task, args.map_index, logical_date_or_run_id=args.logical_date_or_run_id, create_if_necessary="memory"
+        scheduler_dag.get_task(task_id=args.task_id),
+        args.map_index,
+        logical_date_or_run_id=args.logical_date_or_run_id,
+        create_if_necessary="memory",
     )
-    with create_session() as session, set_current_task_instance_session(session=session):
-        ti.render_templates()
+
+    task = sdk_dag.get_task(args.task_id)
+    context = _get_template_context(ti, task)
+    task.render_template_fields(context)
     for attr in task.template_fields:
         print(
             textwrap.dedent(
-                f"""        # ----------------------------------------------------------
-        # property: {attr}
-        # ----------------------------------------------------------
-        {getattr(ti.task, attr)}
-        """
-            )
+                f"""\
+                # ----------------------------------------------------------
+                # property: {attr}
+                # ----------------------------------------------------------
+                """
+            ),
+            getattr(context["task"], attr),  # This shouldn't be dedented.
+            sep="",
         )
 
 
+@deprecated_for_airflowctl("airflowctl tasks clear")
 @cli_utils.action_cli(check_db=False)
 @providers_configuration_loaded
 def task_clear(args) -> None:
     """Clear all task instances or only those matched by regex for a DAG(s)."""
-    logging.basicConfig(level=settings.LOGGING_LEVEL, format=settings.SIMPLE_LOG_FORMAT)
+    logging.basicConfig(level=logging.INFO, format=settings.SIMPLE_LOG_FORMAT)
+    task_pattern = None
+    if args.task_regex:
+        try:
+            task_pattern = re.compile(args.task_regex)
+        except re.error as e:
+            raise SystemExit(f"Invalid --task-regex {args.task_regex!r}: {e}")
+
     if args.dag_id and not args.bundle_name and not args.dag_regex and not args.task_regex:
-        dags = [get_dag_by_file_location(args.dag_id)]
+        dags = [get_db_dag(bundle_names=args.bundle_name, dag_id=args.dag_id)]
     else:
         # todo clear command only accepts a single dag_id. no reason for get_dags with 's' except regex?
         # Reading from_db because clear method still not implemented in Task SDK DAG
         dags = get_dags(args.bundle_name, args.dag_id, use_regex=args.dag_regex, from_db=True)
 
-        if args.task_regex:
+        if task_pattern:
             for idx, dag in enumerate(dags):
                 dags[idx] = dag.partial_subset(
-                    task_ids=args.task_regex,
+                    task_ids={task_id for task_id in dag.task_ids if task_pattern.search(task_id)},
                     include_downstream=args.downstream,
                     include_upstream=args.upstream,
                 )
 
-    SchedulerDAG.clear_dags(
+    if not args.yes:
+        tis = SerializedDAG.clear_dags(
+            dags,
+            start_date=args.start_date,
+            end_date=args.end_date,
+            only_failed=args.only_failed,
+            only_running=args.only_running,
+            dry_run=True,
+        )
+        if not tis:
+            print("Nothing to clear.")
+            return
+        if not ask_yesno(f"You are about to delete these {len(tis)} tasks:\n{tis}\n\nAre you sure? [y/n]"):
+            print("Cancelled, nothing was cleared.")
+            return
+
+    cleared = SerializedDAG.clear_dags(
         dags,
         start_date=args.start_date,
         end_date=args.end_date,
         only_failed=args.only_failed,
         only_running=args.only_running,
-        confirm_prompt=not args.yes,
+        keep_task_state=args.keep_task_state,
     )
+    if not cleared:
+        print("Nothing to clear.")

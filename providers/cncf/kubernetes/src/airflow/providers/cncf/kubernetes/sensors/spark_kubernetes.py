@@ -23,12 +23,11 @@ from typing import TYPE_CHECKING
 
 from kubernetes import client
 
-from airflow.exceptions import AirflowException
 from airflow.providers.cncf.kubernetes.hooks.kubernetes import KubernetesHook
-from airflow.providers.cncf.kubernetes.version_compat import BaseSensorOperator
+from airflow.providers.common.compat.sdk import AirflowException, BaseSensorOperator
 
 if TYPE_CHECKING:
-    from airflow.utils.context import Context
+    from airflow.sdk import Context
 
 
 class SparkKubernetesSensor(BaseSensorOperator):
@@ -49,7 +48,7 @@ class SparkKubernetesSensor(BaseSensorOperator):
     :param api_version: kubernetes api version of sparkApplication
     """
 
-    template_fields: Sequence[str] = ("application_name", "namespace")
+    template_fields: Sequence[str] = ("application_name", "namespace", "kubernetes_conn_id")
     FAILURE_STATES = ("FAILED", "UNKNOWN")
     SUCCESS_STATES = ("COMPLETED",)
 

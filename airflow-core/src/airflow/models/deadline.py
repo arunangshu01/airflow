@@ -17,38 +17,83 @@
 from __future__ import annotations
 
 import logging
+import warnings
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from enum import Enum
-from functools import cached_property
-from typing import TYPE_CHECKING, Any, cast
+from inspect import signature
+from typing import TYPE_CHECKING, Any, Protocol, cast
+from uuid import UUID
 
-import sqlalchemy_jsonfield
 import uuid6
-from sqlalchemy import Column, ForeignKey, Index, Integer, String, and_, select
-from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import relationship
-from sqlalchemy_utils import UUIDType
+from sqlalchemy import Boolean, ForeignKey, Index, Integer, Uuid, and_, func, select, text
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from airflow._shared.observability.metrics import stats
 from airflow._shared.timezones import timezone
-from airflow.models import Trigger
-from airflow.models.base import Base, StringID
-from airflow.serialization.serde import deserialize, serialize
-from airflow.settings import json
-from airflow.triggers.deadline import PAYLOAD_STATUS_KEY, DeadlineCallbackTrigger
+from airflow.configuration import conf
+from airflow.exceptions import RemovedInAirflow4Warning
+from airflow.models.base import Base
+from airflow.models.callback import (
+    Callback,
+    ExecutorCallback,
+    TriggererCallback,
+)
+from airflow.utils.helpers import prune_dict
 from airflow.utils.log.logging_mixin import LoggingMixin
 from airflow.utils.session import provide_session
-from airflow.utils.sqlalchemy import UtcDateTime
+from airflow.utils.sqlalchemy import UtcDateTime, get_dialect_name
+from airflow.utils.state import CallbackState
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
+    from sqlalchemy.sql import ColumnElement
 
-    from airflow.sdk.definitions.deadline import Callback
-    from airflow.triggers.base import TriggerEvent
+    from airflow.models.callback import CallbackDefinitionProtocol
+    from airflow.models.deadline_alert import DeadlineAlert
 
 
 logger = logging.getLogger(__name__)
+
+CALLBACK_METRICS_PREFIX = "deadline_alerts"
+
+# Must be in sync with the identically named constants in airflow.sdk.definitions.deadline
+EVALUATION_TIMING_FIELD = "evaluation_timing"
+DAGRUN_CREATED_TIMING = "DAGRUN_CREATED"
+DAGRUN_QUEUED_TIMING = "DAGRUN_QUEUED"
+
+
+class DeadlineDagRunProtocol(Protocol):
+    """The Dag run interface deadline references are evaluated against."""
+
+    dag_id: str
+    logical_date: datetime | None
+    queued_at: datetime | None
+
+
+def _get_evaluation_kwargs(reference: Any, evaluator: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Return the evaluation arguments accepted by a deadline reference."""
+    required_kwargs: set[str] | None = getattr(reference, "required_kwargs", None)
+    if required_kwargs is not None:
+        warnings.warn(
+            "required_kwargs is deprecated. Declare the keyword-only parameters your "
+            "_evaluate_with() implementation needs instead.",
+            RemovedInAirflow4Warning,
+            stacklevel=3,
+        )
+        kwargs = {key: value for key, value in kwargs.items() if key in required_kwargs}
+        if missing_kwargs := required_kwargs - kwargs.keys():
+            raise ValueError(
+                f"{reference.__class__.__name__} is missing required parameters: {', '.join(missing_kwargs)}"
+            )
+        return kwargs
+
+    parameters = signature(evaluator).parameters
+    if any(param.kind is param.VAR_KEYWORD for param in parameters.values()):
+        return kwargs
+
+    return {key: value for key, value in kwargs.items() if key in parameters}
 
 
 class classproperty:
@@ -78,75 +123,88 @@ class classproperty:
         return self.method(cls)
 
 
-class DeadlineCallbackState(str, Enum):
-    """
-    All possible states of deadline callbacks once the deadline is missed.
-
-    `None` state implies that the deadline is pending (`deadline_time` hasn't passed yet).
-    """
-
-    QUEUED = "queued"
-    SUCCESS = "success"
-    FAILED = "failed"
-
-
 class Deadline(Base):
     """A Deadline is a 'need-by' date which triggers a callback if the provided time has passed."""
 
     __tablename__ = "deadline"
 
-    id = Column(UUIDType(binary=False), primary_key=True, default=uuid6.uuid7)
+    id: Mapped[UUID] = mapped_column(Uuid(), primary_key=True, default=uuid6.uuid7)
+    created_at: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False, default=timezone.utcnow)
+    last_updated_at: Mapped[datetime] = mapped_column(
+        UtcDateTime, nullable=False, default=timezone.utcnow, onupdate=timezone.utcnow
+    )
 
-    # If the Deadline Alert is for a DAG, store the DAG ID and Run ID from the dag_run.
-    dag_id = Column(StringID(), ForeignKey("dag.dag_id", ondelete="CASCADE"))
-    dagrun_id = Column(Integer, ForeignKey("dag_run.id", ondelete="CASCADE"))
-
-    # The time after which the Deadline has passed and the callback should be triggered.
-    deadline_time = Column(UtcDateTime, nullable=False)
-    # The (serialized) callback to be called when the Deadline has passed.
-    _callback = Column("callback", sqlalchemy_jsonfield.JSONField(json=json), nullable=False)
-    # The state of the deadline callback
-    callback_state = Column(String(20))
-
+    # If the Deadline Alert is for a DAG, store the DAG run ID from the dag_run.
+    dagrun_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("dag_run.id", ondelete="CASCADE"), nullable=True
+    )
     dagrun = relationship("DagRun", back_populates="deadlines")
 
-    # The Trigger where the callback is running
-    trigger_id = Column(Integer, ForeignKey("trigger.id"), nullable=True)
-    trigger = relationship("Trigger", back_populates="deadline")
+    # The time after which the Deadline has passed and the callback should be triggered.
+    deadline_time: Mapped[datetime] = mapped_column(UtcDateTime, nullable=False)
 
-    __table_args__ = (Index("deadline_callback_state_time_idx", callback_state, deadline_time, unique=False),)
+    # Whether the deadline has been marked as missed by the scheduler
+    missed: Mapped[bool] = mapped_column(Boolean, nullable=False)
+
+    # Callback that will run when this deadline is missed
+    callback_id: Mapped[UUID] = mapped_column(
+        Uuid(), ForeignKey("callback.id", ondelete="CASCADE"), nullable=False
+    )
+    callback = relationship("Callback", uselist=False, cascade="all, delete-orphan", single_parent=True)
+
+    # The DeadlineAlert that generated this deadline
+    deadline_alert_id: Mapped[UUID | None] = mapped_column(
+        Uuid(), ForeignKey("deadline_alert.id", ondelete="SET NULL"), nullable=True
+    )
+    deadline_alert: Mapped[DeadlineAlert | None] = relationship("DeadlineAlert")
+
+    __table_args__ = (
+        Index("deadline_missed_deadline_time_idx", missed, deadline_time, unique=False),
+        Index("deadline_callback_id_idx", callback_id, unique=False),
+    )
 
     def __init__(
         self,
         deadline_time: datetime,
-        callback: Callback,
+        callback: CallbackDefinitionProtocol,
+        dagrun_id: int,
+        deadline_alert_id: UUID | None,
         dag_id: str | None = None,
-        dagrun_id: int | None = None,
+        bundle_name: str | None = None,
     ):
         super().__init__()
         self.deadline_time = deadline_time
-        self._callback = serialize(callback)
-        self.dag_id = dag_id
         self.dagrun_id = dagrun_id
+        self.missed = False
+        self.callback = Callback.create_from_sdk_def(
+            callback_def=callback, prefix=CALLBACK_METRICS_PREFIX, dag_id=dag_id
+        )
+        self.callback.bundle_name = bundle_name
+        self.deadline_alert_id = deadline_alert_id
 
     def __repr__(self):
         def _determine_resource() -> tuple[str, str]:
             """Determine the type of resource based on which values are present."""
-            if self.dag_id and self.dagrun_id:
-                # The deadline is for a dagrun:
-                return "DagRun", f"Dag: {self.dag_id} Run: {self.dagrun_id}"
+            if self.dagrun_id:
+                # Guard the relationship: the FK can be set while ``dagrun`` resolves to None (e.g.
+                # after a cascade delete). __repr__ must not raise, so fall back to the id-only form.
+                dag_id = self.dagrun.dag_id if self.dagrun is not None else "<unknown>"
+                return "DagRun", f"Dag: {dag_id} Run: {self.dagrun_id}"
 
             return "Unknown", ""
 
         resource_type, resource_details = _determine_resource()
 
         return (
-            f"[{resource_type} Deadline] {resource_details} needed by "
-            f"{self.deadline_time} or run: {self.callback.path}({self.callback.kwargs or ''})"
+            f"[{resource_type} Deadline] "
+            f"created at {self.created_at}, "
+            f"{resource_details}, "
+            f"needed by {self.deadline_time} "
+            f"or run: {self.callback}"
         )
 
     @classmethod
-    def prune_deadlines(cls, *, session: Session, conditions: dict[Column, Any]) -> int:
+    def prune_deadlines(cls, *, session: Session, conditions: dict[Mapped, Any]) -> int:
         """
         Remove deadlines from the table which match the provided conditions and return the number removed.
 
@@ -158,6 +216,7 @@ class Deadline(Base):
         :param session: Session to use.
         """
         from airflow.models import DagRun  # Avoids circular import
+        from airflow.models.dag import DagModel
 
         # Assemble the filter conditions.
         filter_conditions = [column == value for column, value in conditions.items()]
@@ -165,10 +224,12 @@ class Deadline(Base):
             return 0
 
         try:
-            # Get deadlines which match the provided conditions and their associated DagRuns.
-            deadline_dagrun_pairs = (
-                session.query(Deadline, DagRun).join(DagRun).filter(and_(*filter_conditions)).all()
-            )
+            # Exclude deadlines already marked ``missed``: the scheduler owns their (queued)
+            # callbacks, so prune must never cascade-delete them.
+            deadline_dagrun_pairs = session.execute(
+                select(Deadline, DagRun).join(DagRun).where(and_(*filter_conditions)).where(~Deadline.missed)
+            ).all()
+
         except AttributeError as e:
             logger.exception("Error resolving deadlines: %s", e)
             raise
@@ -180,9 +241,20 @@ class Deadline(Base):
         dagruns_to_refresh = set()
 
         for deadline, dagrun in deadline_dagrun_pairs:
-            if dagrun.end_date <= deadline.deadline_time:
+            if dagrun.end_date is not None and dagrun.end_date <= deadline.deadline_time:
                 # If the DagRun finished before the Deadline:
                 session.delete(deadline)
+                team_name = (
+                    DagModel.get_team_name(dagrun.dag_id, session=session)
+                    if conf.getboolean("core", "multi_team")
+                    else None
+                )
+                stats.incr(
+                    "deadline_alerts.deadline_not_missed",
+                    tags=prune_dict(
+                        {"dag_id": dagrun.dag_id, "dagrun_id": dagrun.run_id, "team_name": team_name}
+                    ),
+                )
                 deleted_count += 1
                 dagruns_to_refresh.add(dagrun)
         session.flush()
@@ -195,43 +267,97 @@ class Deadline(Base):
 
         return deleted_count
 
-    @cached_property
-    def callback(self) -> Callback:
-        return cast("Callback", deserialize(self._callback))
-
     def handle_miss(self, session: Session):
-        """Handle a missed deadline by running the callback in the appropriate host and updating the `callback_state`."""
-        from airflow.sdk.definitions.deadline import AsyncCallback, SyncCallback
+        """Handle a missed deadline by queueing the callback."""
+        from airflow.models.dag import DagModel  # Avoids circular import
 
-        if isinstance(self.callback, AsyncCallback):
-            callback_trigger = DeadlineCallbackTrigger(
-                callback_path=self.callback.path,
-                callback_kwargs=self.callback.kwargs,
-            )
-            trigger_orm = Trigger.from_object(callback_trigger)
-            session.add(trigger_orm)
+        def get_simple_context():
+            from airflow.api_fastapi.core_api.datamodels.dag_run import DAGRunResponse
+            from airflow.models import DagRun
+
+            # TODO: Use the TaskAPI from within Triggerer to fetch full context instead of sending this context
+            #  from the scheduler
+
+            # Fetch the DagRun from the database again to avoid errors when self.dagrun's relationship fields
+            # are not in the current session.
+            dagrun = session.get(DagRun, self.dagrun_id)
+
+            return {
+                "dag_run": DAGRunResponse.model_validate(dagrun).model_dump(mode="json"),
+                "deadline": {"id": str(self.id), "deadline_time": self.deadline_time},
+            }
+
+        def callback_data_with_context():
+            data = self.callback.data.copy()
+            kwargs = dict(data.get("kwargs") or {})
+            kwargs["context"] = get_simple_context()
+            data["kwargs"] = kwargs
+            return data
+
+        callback_failed = False
+        if isinstance(self.callback, TriggererCallback):
+            from airflow.api_fastapi.core_api.datamodels.common import find_reserved_keys
+
+            data = callback_data_with_context()
+            # The triggerer decodes the context with full serde, which rebuilds a value in either
+            # encoding as an object, and strict serialize raises on the current one. Fail the
+            # callback instead of queueing it: raising here would abort the scheduler loop, and the
+            # deadline would be picked up and raise again on every restart.
+            if found := find_reserved_keys(data["kwargs"]["context"], root="context"):
+                _, keys = found
+                logger.error(
+                    "Not queueing the callback of deadline %s for Dag %s, run %s: its context holds "
+                    "reserved serialization keys %s",
+                    self.id,
+                    self.dagrun.dag_id,
+                    self.dagrun.run_id,
+                    ", ".join(keys),
+                )
+                self.callback.state = CallbackState.FAILED
+                self.callback.output = (
+                    f"Not queued: the callback context holds reserved serialization keys {', '.join(keys)}"
+                )
+                callback_failed = True
+            else:
+                self.callback.data = data
+                self.callback.queue(session=session)
+            session.add(self.callback)
             session.flush()
-            self.trigger = trigger_orm
 
-        elif isinstance(self.callback, SyncCallback):
-            raise NotImplementedError("SyncCallback is currently not supported")
+        elif isinstance(self.callback, ExecutorCallback):
+            data = callback_data_with_context()
+            data["deadline_id"] = str(self.id)
+            data["dag_run_id"] = str(self.dagrun.id)
+            data["dag_id"] = self.dagrun.dag_id
+            self.callback.data = data
+
+            self.callback.state = CallbackState.PENDING
+            session.add(self.callback)
+            session.flush()
 
         else:
-            raise TypeError("Unknown Callback type")
+            raise TypeError(f"Unknown Callback type: {type(self.callback).__name__}")
 
-        self.callback_state = DeadlineCallbackState.QUEUED
+        self.missed = True
         session.add(self)
 
-    def handle_callback_event(self, event: TriggerEvent, session: Session):
-        if (status := event.payload.get(PAYLOAD_STATUS_KEY)) and status in {
-            DeadlineCallbackState.SUCCESS,
-            DeadlineCallbackState.FAILED,
-        }:
-            self.trigger = None
-            self.callback_state = event.payload[PAYLOAD_STATUS_KEY]
-            session.add(self)
-        else:
-            logger.error("Unexpected event received: %s", event.payload)
+        team_name = (
+            DagModel.get_team_name(self.dagrun.dag_id, session=session)
+            if conf.getboolean("core", "multi_team")
+            else None
+        )
+        stats.incr(
+            "deadline_alerts.deadline_missed",
+            tags=prune_dict(
+                {"dag_id": self.dagrun.dag_id, "dagrun_id": self.dagrun.run_id, "team_name": team_name}
+            ),
+        )
+        if callback_failed:
+            stats.incr(
+                **self.callback.get_metric_info(
+                    CallbackState.FAILED, self.callback.output, team_name=team_name
+                )
+            )
 
 
 class ReferenceModels:
@@ -265,29 +391,20 @@ class ReferenceModels:
     class BaseDeadlineReference(LoggingMixin, ABC):
         """Base class for all Deadline implementations."""
 
-        # Set of required kwargs - subclasses should override this.
-        required_kwargs: set[str] = set()
+        evaluation_timing: str = DAGRUN_CREATED_TIMING
 
         @classproperty
         def reference_name(cls: Any) -> str:
             return cls.__name__
 
-        def evaluate_with(self, *, session: Session, interval: timedelta, **kwargs: Any) -> datetime:
-            """Validate the provided kwargs and evaluate this deadline with the given conditions."""
-            filtered_kwargs = {k: v for k, v in kwargs.items() if k in self.required_kwargs}
-
-            if missing_kwargs := self.required_kwargs - filtered_kwargs.keys():
-                raise ValueError(
-                    f"{self.__class__.__name__} is missing required parameters: {', '.join(missing_kwargs)}"
-                )
-
-            if extra_kwargs := kwargs.keys() - filtered_kwargs.keys():
-                self.log.debug("Ignoring unexpected parameters: %s", ", ".join(extra_kwargs))
-
-            return self._evaluate_with(session=session, **filtered_kwargs) + interval
+        def evaluate_with(self, *, session: Session, interval: timedelta, **kwargs: Any) -> datetime | None:
+            """Evaluate this deadline with the supplied context."""
+            evaluation_kwargs = _get_evaluation_kwargs(self, self._evaluate_with, kwargs)
+            base_time = self._evaluate_with(session=session, **evaluation_kwargs)
+            return base_time + interval if base_time is not None else None
 
         @abstractmethod
-        def _evaluate_with(self, *, session: Session, **kwargs: Any) -> datetime:
+        def _evaluate_with(self, *, session: Session, dagrun: DeadlineDagRunProtocol) -> datetime | None:
             """Must be implemented by subclasses to perform the actual evaluation."""
             raise NotImplementedError
 
@@ -321,7 +438,7 @@ class ReferenceModels:
 
         _datetime: datetime
 
-        def _evaluate_with(self, *, session: Session, **kwargs: Any) -> datetime:
+        def _evaluate_with(self, *, session: Session, **kwargs) -> datetime | None:
             return self._datetime
 
         def serialize_reference(self) -> dict:
@@ -337,72 +454,105 @@ class ReferenceModels:
     class DagRunLogicalDateDeadline(BaseDeadlineReference):
         """A deadline that returns a DagRun's logical date."""
 
-        required_kwargs = {"dag_id", "run_id"}
-
-        def _evaluate_with(self, *, session: Session, **kwargs: Any) -> datetime:
-            from airflow.models import DagRun
-
-            return _fetch_from_db(DagRun.logical_date, session=session, **kwargs)
+        def _evaluate_with(self, *, session: Session, dagrun: DeadlineDagRunProtocol) -> datetime | None:
+            return dagrun.logical_date
 
     class DagRunQueuedAtDeadline(BaseDeadlineReference):
         """A deadline that returns when a DagRun was queued."""
 
-        required_kwargs = {"dag_id", "run_id"}
+        evaluation_timing: str = DAGRUN_QUEUED_TIMING
+
+        def _evaluate_with(self, *, session: Session, dagrun: DeadlineDagRunProtocol) -> datetime | None:
+            return dagrun.queued_at
+
+    @dataclass
+    class AverageRuntimeDeadline(BaseDeadlineReference):
+        """A deadline that calculates the average runtime from past DAG runs."""
+
+        DEFAULT_LIMIT = 10
+        max_runs: int
+        min_runs: int | None = None
+
+        def __post_init__(self):
+            if self.min_runs is None:
+                self.min_runs = self.max_runs
+            if self.min_runs < 1:
+                raise ValueError("min_runs must be at least 1")
 
         @provide_session
-        def _evaluate_with(self, *, session: Session, **kwargs: Any) -> datetime:
+        def _evaluate_with(self, *, session: Session, dagrun: DeadlineDagRunProtocol) -> datetime | None:
             from airflow.models import DagRun
 
-            return _fetch_from_db(DagRun.queued_at, session=session, **kwargs)
+            dag_id = dagrun.dag_id
+
+            # Get database dialect to use appropriate time difference calculation
+            dialect = get_dialect_name(session)
+
+            # Create database-specific expression for calculating duration in seconds
+            duration_expr: ColumnElement[Any]
+            if dialect == "postgresql":
+                duration_expr = func.extract("epoch", DagRun.end_date - DagRun.start_date)
+            elif dialect == "mysql":
+                # Use TIMESTAMPDIFF to get exact seconds like PostgreSQL EXTRACT(epoch FROM ...)
+                duration_expr = func.timestampdiff(text("SECOND"), DagRun.start_date, DagRun.end_date)
+            elif dialect == "sqlite":
+                duration_expr = (func.julianday(DagRun.end_date) - func.julianday(DagRun.start_date)) * 86400
+            else:
+                raise ValueError(f"Unsupported database dialect: {dialect}")
+
+            # Query for completed DAG runs with both start and end dates
+            # Order by logical_date descending to get most recent runs first
+            query = (
+                select(duration_expr)
+                .filter(DagRun.dag_id == dag_id, DagRun.start_date.isnot(None), DagRun.end_date.isnot(None))
+                .order_by(DagRun.logical_date.desc())
+            )
+
+            # Apply max_runs
+            query = query.limit(self.max_runs)
+
+            # Get all durations and calculate average
+            durations: Sequence = session.execute(query).scalars().all()
+
+            if len(durations) < cast("int", self.min_runs):
+                logger.info(
+                    "Only %d completed DAG runs found for dag_id: %s (need %d), skipping deadline creation",
+                    len(durations),
+                    dag_id,
+                    self.min_runs,
+                )
+                return None
+            # Convert to float to handle Decimal types from MySQL while preserving precision
+            # Use Decimal arithmetic for higher precision, then convert to float
+            from decimal import Decimal
+
+            decimal_durations = [Decimal(str(d)) for d in durations]
+            avg_seconds = float(sum(decimal_durations) / len(decimal_durations))
+            logger.info(
+                "Average runtime for dag_id %s (from %d runs): %.2f seconds",
+                dag_id,
+                len(durations),
+                avg_seconds,
+            )
+            return timezone.utcnow() + timedelta(seconds=avg_seconds)
+
+        def serialize_reference(self) -> dict:
+            return {
+                ReferenceModels.REFERENCE_TYPE_FIELD: self.reference_name,
+                "max_runs": self.max_runs,
+                "min_runs": self.min_runs,
+            }
+
+        @classmethod
+        def deserialize_reference(cls, reference_data: dict):
+            max_runs = reference_data.get("max_runs", cls.DEFAULT_LIMIT)
+            min_runs = reference_data.get("min_runs", max_runs)
+            if min_runs < 1:
+                raise ValueError("min_runs must be at least 1")
+            return cls(
+                max_runs=max_runs,
+                min_runs=min_runs,
+            )
 
 
 DeadlineReferenceType = ReferenceModels.BaseDeadlineReference
-
-
-@provide_session
-def _fetch_from_db(model_reference: Column, session=None, **conditions) -> datetime:
-    """
-    Fetch a datetime value from the database using the provided model reference and filtering conditions.
-
-    For example, to fetch a TaskInstance's start_date:
-        _fetch_from_db(
-            TaskInstance.start_date, dag_id='example_dag', task_id='example_task', run_id='example_run'
-        )
-
-    This generates SQL equivalent to:
-        SELECT start_date
-        FROM task_instance
-        WHERE dag_id = 'example_dag'
-            AND task_id = 'example_task'
-            AND run_id = 'example_run'
-
-    :param model_reference: SQLAlchemy Column to select (e.g., DagRun.logical_date, TaskInstance.start_date)
-    :param conditions: Filtering conditions applied as equality comparisons in the WHERE clause.
-                       Multiple conditions are combined with AND.
-    :param session: SQLAlchemy session (auto-provided by decorator)
-    """
-    query = select(model_reference)
-
-    for key, value in conditions.items():
-        query = query.where(getattr(model_reference.class_, key) == value)
-
-    compiled_query = query.compile(compile_kwargs={"literal_binds": True})
-    pretty_query = "\n    ".join(str(compiled_query).splitlines())
-    logger.debug(
-        "Executing query:\n    %r\nAs SQL:\n    %s",
-        query,
-        pretty_query,
-    )
-
-    try:
-        result = session.scalar(query)
-    except SQLAlchemyError:
-        logger.exception("Database query failed.")
-        raise
-
-    if result is None:
-        message = f"No matching record found in the database for query:\n    {pretty_query}"
-        logger.error(message)
-        raise ValueError(message)
-
-    return result

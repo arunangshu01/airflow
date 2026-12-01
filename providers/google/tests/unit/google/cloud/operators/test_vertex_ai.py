@@ -29,12 +29,12 @@ from google.api_core.gapic_v1.method import DEFAULT
 from google.api_core.retry import Retry
 from google.cloud.aiplatform_v1.types.dataset import Dataset
 
-from airflow.exceptions import AirflowException, AirflowProviderDeprecationWarning, TaskDeferred
+from airflow.exceptions import AirflowProviderDeprecationWarning
+from airflow.providers.common.compat.sdk import AirflowException, TaskDeferred
 from airflow.providers.google.cloud.operators.vertex_ai.auto_ml import (
     CreateAutoMLForecastingTrainingJobOperator,
     CreateAutoMLImageTrainingJobOperator,
     CreateAutoMLTabularTrainingJobOperator,
-    CreateAutoMLVideoTrainingJobOperator,
     DeleteAutoMLTrainingJobOperator,
     ListAutoMLTrainingJobOperator,
 )
@@ -45,6 +45,7 @@ from airflow.providers.google.cloud.operators.vertex_ai.batch_prediction_job imp
 )
 from airflow.providers.google.cloud.operators.vertex_ai.custom_job import (
     CreateCustomContainerTrainingJobOperator,
+    CreateCustomJobOperator,
     CreateCustomPythonPackageTrainingJobOperator,
     CreateCustomTrainingJobOperator,
     DeleteCustomTrainingJobOperator,
@@ -232,6 +233,27 @@ TEST_PYTHON_VERSION: str = "3.10"
 TEST_RAY_VERSION: str = "2.33"
 TEST_CLUSTER_NAME: str = "test-cluster-name"
 TEST_CLUSTER_ID: str = "test-cluster-id"
+
+TEST_CUSTOM_JOB = {
+    "display_name": DISPLAY_NAME,
+    "job_spec": {
+        "scheduling": {"disable_retries": True},
+        "worker_pool_specs": [
+            {
+                "machine_spec": {
+                    "machine_type": MACHINE_TYPE,
+                    "accelerator_type": ACCELERATOR_TYPE,
+                    "accelerator_count": ACCELERATOR_COUNT,
+                },
+                "replica_count": REPLICA_COUNT,
+                "container_spec": {
+                    "image_uri": "test_image_uri",
+                    "command": ["python3", "-c", "test_python_code"],
+                },
+            }
+        ],
+    },
+}
 
 
 class TestVertexAICreateCustomContainerTrainingJobOperator:
@@ -1236,10 +1258,7 @@ class TestVertexAIDeleteCustomTrainingJobOperator:
             dag_id="test_template_body_templating_dag",
             task_id="test_template_body_templating_task",
         )
-        session.add(ti)
-        session.commit()
-        ti.render_templates()
-        task: DeleteCustomTrainingJobOperator = ti.task
+        task = ti.render_templates()
         assert task.training_pipeline_id == "training-pipeline-id"
         assert task.custom_job_id == "custom_job_id"
         assert task.region == "region"
@@ -1864,92 +1883,6 @@ class TestVertexAICreateAutoMLTabularTrainingJobOperator:
         )
 
 
-class TestVertexAICreateAutoMLVideoTrainingJobOperator:
-    @mock.patch("google.cloud.aiplatform.datasets.VideoDataset")
-    @mock.patch(VERTEX_AI_PATH.format("auto_ml.AutoMLHook"))
-    def test_execute(self, mock_hook, mock_dataset):
-        mock_hook.return_value.create_auto_ml_video_training_job.return_value = (None, "training_id")
-        op = CreateAutoMLVideoTrainingJobOperator(
-            task_id=TASK_ID,
-            gcp_conn_id=GCP_CONN_ID,
-            impersonation_chain=IMPERSONATION_CHAIN,
-            display_name=DISPLAY_NAME,
-            dataset_id=TEST_DATASET_ID,
-            prediction_type="classification",
-            model_type="CLOUD",
-            sync=True,
-            region=GCP_LOCATION,
-            project_id=GCP_PROJECT,
-            parent_model=TEST_PARENT_MODEL,
-        )
-        op.execute(context={"ti": mock.MagicMock(), "task": mock.MagicMock()})
-        mock_hook.assert_called_once_with(gcp_conn_id=GCP_CONN_ID, impersonation_chain=IMPERSONATION_CHAIN)
-        mock_dataset.assert_called_once_with(dataset_name=TEST_DATASET_ID)
-        mock_hook.return_value.create_auto_ml_video_training_job.assert_called_once_with(
-            project_id=GCP_PROJECT,
-            region=GCP_LOCATION,
-            display_name=DISPLAY_NAME,
-            dataset=mock_dataset.return_value,
-            parent_model=TEST_PARENT_MODEL,
-            prediction_type="classification",
-            model_type="CLOUD",
-            labels=None,
-            training_encryption_spec_key_name=None,
-            model_encryption_spec_key_name=None,
-            training_fraction_split=None,
-            test_fraction_split=None,
-            training_filter_split=None,
-            test_filter_split=None,
-            model_display_name=None,
-            model_labels=None,
-            sync=True,
-            is_default_version=None,
-            model_version_aliases=None,
-            model_version_description=None,
-        )
-
-    @mock.patch("google.cloud.aiplatform.datasets.VideoDataset")
-    @mock.patch(VERTEX_AI_PATH.format("auto_ml.AutoMLHook"))
-    def test_execute__parent_model_version_index_is_removed(self, mock_hook, mock_dataset):
-        mock_hook.return_value.create_auto_ml_video_training_job.return_value = (None, "training_id")
-        op = CreateAutoMLVideoTrainingJobOperator(
-            task_id=TASK_ID,
-            gcp_conn_id=GCP_CONN_ID,
-            impersonation_chain=IMPERSONATION_CHAIN,
-            display_name=DISPLAY_NAME,
-            dataset_id=TEST_DATASET_ID,
-            prediction_type="classification",
-            model_type="CLOUD",
-            sync=True,
-            region=GCP_LOCATION,
-            project_id=GCP_PROJECT,
-            parent_model=VERSIONED_TEST_PARENT_MODEL,
-        )
-        op.execute(context={"ti": mock.MagicMock(), "task": mock.MagicMock()})
-        mock_hook.return_value.create_auto_ml_video_training_job.assert_called_once_with(
-            project_id=GCP_PROJECT,
-            region=GCP_LOCATION,
-            display_name=DISPLAY_NAME,
-            dataset=mock_dataset.return_value,
-            parent_model=TEST_PARENT_MODEL,
-            prediction_type="classification",
-            model_type="CLOUD",
-            labels=None,
-            training_encryption_spec_key_name=None,
-            model_encryption_spec_key_name=None,
-            training_fraction_split=None,
-            test_fraction_split=None,
-            training_filter_split=None,
-            test_filter_split=None,
-            model_display_name=None,
-            model_labels=None,
-            sync=True,
-            is_default_version=None,
-            model_version_aliases=None,
-            model_version_description=None,
-        )
-
-
 class TestVertexAIDeleteAutoMLTrainingJobOperator:
     @mock.patch(VERTEX_AI_PATH.format("auto_ml.AutoMLHook"))
     def test_execute(self, mock_hook):
@@ -1988,10 +1921,7 @@ class TestVertexAIDeleteAutoMLTrainingJobOperator:
             dag_id="test_template_body_templating_dag",
             task_id="test_template_body_templating_task",
         )
-        session.add(ti)
-        session.commit()
-        ti.render_templates()
-        task: DeleteAutoMLTrainingJobOperator = ti.task
+        task = ti.render_templates()
         assert task.training_pipeline_id == "training-pipeline-id"
         assert task.region == "region"
         assert task.project_id == "project-id"
@@ -2951,9 +2881,10 @@ class TestVertexAIDeleteModelVersionOperator:
 
 
 class TestVertexAIRunPipelineJobOperator:
+    @pytest.mark.parametrize("reserved_ip_ranges", [None, [], ["range-1", "range-2"]])
     @mock.patch(VERTEX_AI_PATH.format("pipeline_job.PipelineJobHook"))
     @mock.patch("google.cloud.aiplatform_v1.types.PipelineJob.to_dict")
-    def test_execute(self, to_dict_mock, mock_hook):
+    def test_execute(self, to_dict_mock, mock_hook, reserved_ip_ranges):
         op = RunPipelineJobOperator(
             task_id=TASK_ID,
             gcp_conn_id=GCP_CONN_ID,
@@ -2972,6 +2903,7 @@ class TestVertexAIRunPipelineJobOperator:
             failure_policy="",
             service_account="",
             network="",
+            reserved_ip_ranges=reserved_ip_ranges,
             create_request_timeout=None,
             experiment=None,
         )
@@ -2992,6 +2924,7 @@ class TestVertexAIRunPipelineJobOperator:
             failure_policy="",
             service_account="",
             network="",
+            reserved_ip_ranges=reserved_ip_ranges,
             create_request_timeout=None,
             experiment=None,
         )
@@ -3263,4 +3196,31 @@ class TestVertexAIDeleteRayClusterOperator:
             location=GCP_LOCATION,
             project_id=GCP_PROJECT,
             cluster_id=TEST_CLUSTER_ID,
+        )
+
+
+class TestVertexAICreateCustomJobOperator:
+    @mock.patch(VERTEX_AI_PATH.format("custom_job.CustomJob.to_dict"))
+    @mock.patch(VERTEX_AI_PATH.format("custom_job.CustomJobHook"))
+    def test_execute(self, mock_hook, to_dict_mock):
+        op = CreateCustomJobOperator(
+            task_id=TASK_ID,
+            gcp_conn_id=GCP_CONN_ID,
+            impersonation_chain=IMPERSONATION_CHAIN,
+            region=GCP_LOCATION,
+            project_id=GCP_PROJECT,
+            custom_job=TEST_CUSTOM_JOB,
+            retry=RETRY,
+            timeout=TIMEOUT,
+            metadata=METADATA,
+        )
+        op.execute(context={"ti": mock.MagicMock(), "task": mock.MagicMock()})
+        mock_hook.assert_called_once_with(gcp_conn_id=GCP_CONN_ID, impersonation_chain=IMPERSONATION_CHAIN)
+        mock_hook.return_value.create_custom_job.assert_called_once_with(
+            region=GCP_LOCATION,
+            project_id=GCP_PROJECT,
+            custom_job=TEST_CUSTOM_JOB,
+            retry=RETRY,
+            timeout=TIMEOUT,
+            metadata=METADATA,
         )

@@ -24,15 +24,14 @@ from collections.abc import Sequence
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING
 
-from airflow.exceptions import AirflowException
+from airflow.providers.common.compat.sdk import AirflowException, BaseOperator
 from airflow.providers.google.cloud.hooks.gcs import GCSHook
 from airflow.providers.samba.hooks.samba import SambaHook
-from airflow.providers.samba.version_compat import BaseOperator
 
 WILDCARD = "*"
 
 if TYPE_CHECKING:
-    from airflow.providers.samba.version_compat import Context
+    from airflow.providers.common.compat.sdk import Context
 
 
 class GCSToSambaOperator(BaseOperator):
@@ -104,6 +103,8 @@ class GCSToSambaOperator(BaseOperator):
         "source_object",
         "destination_path",
         "impersonation_chain",
+        "gcp_conn_id",
+        "samba_conn_id",
     )
     ui_color = "#f0eee4"
 
@@ -178,7 +179,17 @@ class GCSToSambaOperator(BaseOperator):
                 source_object = os.path.relpath(source_object, start=prefix)
             else:
                 source_object = os.path.basename(source_object)
-        return os.path.join(self.destination_path, source_object)
+        # Source object names come from the GCS bucket and may contain ".." segments.
+        # Normalize the joined path and make sure it stays within destination_path so a
+        # crafted object name cannot resolve a write target outside the configured directory.
+        resolved = os.path.normpath(os.path.join(self.destination_path, source_object))
+        base = os.path.normpath(self.destination_path)
+        if resolved != base and not resolved.startswith(base + os.sep):
+            raise ValueError(
+                f"Resolved destination path {resolved!r} is outside the configured "
+                f"destination_path {base!r}; refusing to write outside it."
+            )
+        return resolved
 
     def _copy_single_object(
         self,

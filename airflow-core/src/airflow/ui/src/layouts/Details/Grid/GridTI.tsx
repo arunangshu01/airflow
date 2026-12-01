@@ -16,157 +16,159 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { Badge, chakra, Flex } from "@chakra-ui/react";
 import type { MouseEvent } from "react";
-import React, { useRef } from "react";
-import { useTranslation } from "react-i18next";
-import { Link, useParams } from "react-router-dom";
+
+import { Badge, Box, Flex } from "@chakra-ui/react";
+import { Link, useLocation, useParams, useSearchParams } from "react-router-dom";
 
 import type { LightGridTaskInstanceSummary } from "openapi/requests/types.gen";
+
 import { StateIcon } from "src/components/StateIcon";
-import Time from "src/components/Time";
+import TaskInstanceTooltip from "src/components/TaskInstanceTooltip";
+
+import { useColorMode } from "src/context/colorMode";
+import { setExecutionCoordinates, stripExecutionParams } from "src/utils/executionParams";
+import { buildTaskInstanceUrl } from "src/utils/links";
+import { sortStateEntries } from "src/utils/stateUtils";
+
+import { NOTE_GRADIENT, SELECTED_TASK_OUTLINE_COLOR, TASK_BAR_HEIGHT_PX } from "./constants";
+
+const BACK_CARD_OFFSET_PX = 2.5;
+const STACK_GAP_SHADOW = "0.5px 0.5px 0 0 var(--chakra-colors-bg)";
+const buildBackCardShadow = (state: string) =>
+  `${STACK_GAP_SHADOW}, ${BACK_CARD_OFFSET_PX}px ${BACK_CARD_OFFSET_PX}px 0 0 var(--chakra-colors-${state}-solid)`;
 
 type Props = {
   readonly dagId: string;
+  readonly hasNote?: boolean;
   readonly instance: LightGridTaskInstanceSummary;
   readonly isGroup?: boolean;
   readonly isMapped?: boolean | null;
+  // Set only while cells are multi-selected, and then it alone decides which cells are outlined.
+  readonly isMultiSelected?: boolean;
   readonly label: string;
-  readonly onClick?: () => void;
+  readonly loopMaxIterations?: number | null;
+  readonly onClick?: (event: MouseEvent<HTMLAnchorElement>) => void;
   readonly runId: string;
-  readonly search: string;
   readonly taskId: string;
 };
 
-const onMouseEnter = (event: MouseEvent<HTMLDivElement>) => {
-  const tasks = document.querySelectorAll<HTMLDivElement>(`#${event.currentTarget.id}`);
+export const GridTI = ({
+  dagId,
+  hasNote = false,
+  instance,
+  isGroup,
+  isMapped,
+  isMultiSelected,
+  loopMaxIterations,
+  onClick,
+  runId,
+  taskId,
+}: Props) => {
+  const { groupId: selectedGroupId, runId: selectedRunId, taskId: selectedTaskId } = useParams();
+  const { colorMode = "light" } = useColorMode();
+  const location = useLocation();
 
-  tasks.forEach((task) => {
-    task.style.backgroundColor = "var(--chakra-colors-blue-subtle)";
-  });
-};
+  const [searchParams] = useSearchParams();
 
-const onMouseLeave = (event: MouseEvent<HTMLDivElement>) => {
-  const tasks = document.querySelectorAll<HTMLDivElement>(`#${event.currentTarget.id}`);
+  const hasTaskInstance = instance.dag_version_number !== null && instance.dag_version_number !== undefined;
+  const taskUrl = hasTaskInstance
+    ? buildTaskInstanceUrl({
+        currentPathname: location.pathname,
+        dagId,
+        isGroup,
+        isMapped: Boolean(isMapped),
+        runId,
+        taskId,
+      })
+    : `/dags/${dagId}/tasks/${isGroup ? "group/" : ""}${taskId}`;
 
-  tasks.forEach((task) => {
-    task.style.backgroundColor = "";
-  });
-};
+  const redirectionSearch = setExecutionCoordinates(
+    stripExecutionParams(searchParams),
+    instance.latest_region_id,
+    instance.latest_region_index,
+  ).toString();
 
-const Instance = ({ dagId, instance, isGroup, isMapped, onClick, runId, search, taskId }: Props) => {
-  const { groupId: selectedGroupId, taskId: selectedTaskId } = useParams();
-  const { t: translate } = useTranslation();
-  const debounceTimeoutRef = useRef<NodeJS.Timeout | undefined>(undefined);
-  const tooltipRef = useRef<HTMLElement | undefined>(undefined);
-
-  const onBadgeMouseEnter = (event: MouseEvent<HTMLDivElement>) => {
-    // Clear any existing timeout
-    if (debounceTimeoutRef.current) {
-      clearTimeout(debounceTimeoutRef.current);
-    }
-
-    // Store reference to the tooltip element
-    const tooltip = event.currentTarget.querySelector("#tooltip") as HTMLElement;
-
-    tooltipRef.current = tooltip;
-
-    // Set a new timeout to show the tooltip after 200ms
-    debounceTimeoutRef.current = setTimeout(() => {
-      if (tooltipRef.current) {
-        tooltipRef.current.style.visibility = "visible";
-      }
-    }, 200);
-  };
-
-  const onBadgeMouseLeave = () => {
-    // Clear any existing timeout
-    if (debounceTimeoutRef.current) {
-      clearTimeout(debounceTimeoutRef.current);
-      debounceTimeoutRef.current = undefined;
-    }
-
-    // Hide the tooltip immediately
-    if (tooltipRef.current) {
-      tooltipRef.current.style.visibility = "hidden";
-      tooltipRef.current = undefined;
-    }
-  };
+  const isSelectedRow = selectedTaskId === taskId || selectedGroupId === taskId;
+  const isSelectedTaskInstance = isMultiSelected ?? (selectedRunId === runId && isSelectedRow);
+  const selectedOutlineColor = SELECTED_TASK_OUTLINE_COLOR[colorMode];
+  const isStacked = Boolean(isMapped) || Boolean(isGroup);
+  const frontCardState = instance.state ?? "none";
+  const backCardState = isStacked
+    ? (sortStateEntries(instance.child_states).find(([state]) => state !== frontCardState)?.[0] ??
+      frontCardState)
+    : undefined;
+  const badgeSize = `${isStacked ? TASK_BAR_HEIGHT_PX - 1 : TASK_BAR_HEIGHT_PX}px`;
+  const stackPadding = isStacked ? `${BACK_CARD_OFFSET_PX}px` : undefined;
 
   return (
     <Flex
       alignItems="center"
-      bg={selectedTaskId === taskId || selectedGroupId === taskId ? "blue.muted" : undefined}
+      bg={isSelectedRow ? "brand.emphasized" : undefined}
+      data-run-id={runId}
+      data-selected={isSelectedRow}
+      data-task-id={taskId}
       height="20px"
-      id={taskId.replaceAll(".", "-")}
+      id={`task-${taskId.replaceAll(".", "-")}`}
       justifyContent="center"
       key={taskId}
-      onMouseEnter={onMouseEnter}
-      onMouseLeave={onMouseLeave}
-      px="2px"
+      position="relative"
       py={0}
       transition="background-color 0.2s"
-      zIndex={1}
+      width="18px"
     >
-      <Link
-        onClick={onClick}
-        replace
-        to={{
-          pathname: `/dags/${dagId}/runs/${runId}/tasks/${isGroup ? "group/" : ""}${taskId}${isMapped ? "/mapped" : ""}`,
-          search,
-        }}
+      <TaskInstanceTooltip
+        loopMaxIterations={loopMaxIterations}
+        openDelay={500}
+        positioning={{ placement: "bottom" }}
+        runId={runId}
+        taskInstance={instance}
       >
-        <Badge
+        <Box
+          as="span"
           borderRadius={4}
-          colorPalette={instance.state ?? "none"}
-          height="14px"
-          minH={0}
-          onMouseEnter={onBadgeMouseEnter}
-          onMouseLeave={onBadgeMouseLeave}
-          p={0}
-          position="relative"
-          variant="solid"
-          width="14px"
+          display="flex"
+          outlineColor={isSelectedTaskInstance ? selectedOutlineColor : undefined}
+          outlineOffset={isStacked ? "0px" : "1px"}
+          outlineStyle={isSelectedTaskInstance ? "solid" : undefined}
+          outlineWidth={isSelectedTaskInstance ? "2px" : undefined}
+          pb={stackPadding}
+          pr={stackPadding}
+          transition="outline-color 0.2s"
         >
-          <StateIcon
-            size={10}
-            state={instance.state}
-            style={{
-              marginLeft: "2px",
+          <Link
+            data-testid={`grid-${runId}-${taskId}`}
+            id={`grid-${runId}-${taskId}`}
+            onClick={onClick}
+            replace
+            to={{
+              pathname: taskUrl,
+              search: redirectionSearch,
             }}
-          />
-          <chakra.span
-            bg="bg.inverted"
-            borderRadius={2}
-            bottom={0}
-            color="fg.inverted"
-            id="tooltip"
-            p={2}
-            position="absolute"
-            right={0}
-            visibility="hidden"
-            zIndex="tooltip"
           >
-            {translate("taskId")}: {taskId}
-            <br />
-            {translate("state")}: {instance.state}
-            {instance.min_start_date !== null && (
-              <>
-                <br />
-                {translate("startDate")}: <Time datetime={instance.min_start_date} />
-              </>
-            )}
-            {instance.max_end_date !== null && (
-              <>
-                <br />
-                {translate("endDate")}: <Time datetime={instance.max_end_date} />
-              </>
-            )}
-          </chakra.span>
-        </Badge>
-      </Link>
+            <Badge
+              alignItems="center"
+              borderRadius={4}
+              colorPalette={frontCardState}
+              data-selected={isSelectedTaskInstance || undefined}
+              data-testid="task-state-badge"
+              display="flex"
+              height={badgeSize}
+              justifyContent="center"
+              minH={0}
+              p={0}
+              style={{
+                background: hasNote ? NOTE_GRADIENT : undefined,
+                boxShadow: backCardState === undefined ? undefined : buildBackCardShadow(backCardState),
+              }}
+              variant="solid"
+              width={badgeSize}
+            >
+              <StateIcon size={10} state={instance.state} />
+            </Badge>
+          </Link>
+        </Box>
+      </TaskInstanceTooltip>
     </Flex>
   );
 };
-
-export const GridTI = React.memo(Instance);

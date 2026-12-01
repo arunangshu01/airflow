@@ -19,13 +19,13 @@ Architecture Overview
 =====================
 
 Airflow is a platform that lets you build and run *workflows*. A workflow is represented as a
-:doc:`DAG <dags>` (a Directed Acyclic Graph), and contains individual pieces of work called
+:doc:`Dag <dags>` (a Directed Acyclic Graph), and contains individual pieces of work called
 :doc:`tasks`, arranged with dependencies and data flows taken into account.
 
 .. image:: ../img/ui-light/edge_label_example.png
-  :alt: An example Airflow DAG, rendered in Graph
+  :alt: An example Airflow Dag, rendered in Graph
 
-A DAG specifies the dependencies between tasks, which defines the order in which to execute the tasks.
+A Dag specifies the dependencies between tasks, which defines the order in which to execute the tasks.
 Tasks describe what to do, be it fetching data, running analysis, triggering other systems, or more.
 
 Airflow itself is agnostic to what you're running - it will happily orchestrate and run anything,
@@ -49,17 +49,19 @@ A minimal Airflow installation consists of the following components:
   a configuration property of the *scheduler*, not a separate component and runs within the scheduler
   process. There are several executors available out of the box, and you can also write your own.
 
-* A *dag processor*, which parses DAG files and serializes them into the
-  *metadata database*. More about processing DAG files can be found in
+* A *Dag processor*, which parses Dag files from a *Dag bundle* and serializes them into the
+  *metadata database*. More about processing Dag files can be found in
   :doc:`/administration-and-deployment/dagfile-processing`
 
-* A *webserver*, which presents a handy user interface to inspect, trigger and debug the behaviour of
-  dags and tasks.
+* A *Dag bundle*, which is configured for the *Dag processor* to parse Dag files from and allow *workers* to access the correct version of the Dag file. By default, this is a local folder on disk. More about Dag bundles can be found in
+  :doc:`/administration-and-deployment/dag-bundles`
 
-* A folder of *DAG files*, which is read by the *scheduler* to figure out what tasks to run and when to
-  run them.
+* An *API Server*, which serves the REST API and presents a user interface to inspect, trigger and debug the behaviour of
+  Dags and tasks. The API server is also used by *tasks* using the *task SDK* to communicate state back to Airflow, without requiring direct access
+  to the *metadata database*.
 
-* A *metadata database*, which Airflow components use to store state of workflows and tasks.
+* A *metadata database*, usually PostgreSQL or MySQL, which stores the state of tasks, Dags and variables.
+
   Setting up a metadata database is described in :doc:`/howto/set-up-database` and is required for
   Airflow to work.
 
@@ -76,10 +78,11 @@ performance in your Airflow:
 
 * Optional *triggerer*, which executes deferred tasks in an asyncio event loop. In basic installation
   where deferred tasks are not used, a triggerer is not necessary. More about deferring tasks can be
-  found in :doc:`/authoring-and-scheduling/deferring`.
+  found in :doc:`/authoring-and-scheduling/deferring`. Note that :doc:`Human-in-the-loop </tutorial/hitl>`
+  tasks wait in the scheduler-managed ``awaiting_input`` state and do not use the triggerer.
 
 * Optional folder of *plugins*. Plugins are a way to extend Airflow's functionality (similar to installed
-  packages). Plugins are read by the *scheduler*, *dag processor*, *triggerer* and *webserver*. More about
+  packages). Plugins are read by the *scheduler*, *Dag processor*, *triggerer* and *API server*. More about
   plugins can be found in :doc:`/administration-and-deployment/plugins`.
 
 Deploying Airflow components
@@ -90,14 +93,14 @@ All the components are Python applications that can be deployed using various de
 They can have extra *installed packages* installed in their Python environment. This is useful for example to
 install custom operators or sensors or extend Airflow functionality with custom plugins.
 
-While Airflow can be run in a single machine and with simple installation where only *scheduler* and
-*webserver* are deployed, Airflow is designed to be scalable and secure, and is able to run in a distributed
+While Airflow can be run in a single machine and with simple installation where only *scheduler*, *Dag processor* and
+*API server* are deployed, Airflow is designed to be scalable and secure, and is able to run in a distributed
 environment - where various components can run on different machines, with different security perimeters
 and can be scaled by running multiple instances of the components above.
 
 The separation of components also allow for increased security, by isolating the components from each other
-and by allowing to perform different tasks. For example separating *dag processor* from *scheduler*
-allows to make sure that the *scheduler* does not have access to the *DAG files* and cannot execute
+and by allowing to perform different tasks. For example separating *Dag processor* from *scheduler*
+makes sure that the *scheduler* does not have access to the *Dag bundles* and cannot execute
 code provided by *Dag author*.
 
 Also while single person can run and manage Airflow installation, Airflow Deployment in more complex
@@ -106,8 +109,8 @@ an important aspect of secure Airflow deployment. The roles are described in det
 :doc:`/security/security_model` and generally speaking include:
 
 * Deployment Manager - a person that installs and configures Airflow and manages the deployment
-* Dag author - a person that writes dags and submits them to Airflow
-* Operations User - a person that triggers dags and tasks and monitors their execution
+* Dag author - a person that writes Dags and submits them to Airflow
+* Operations User - a person that triggers Dags and tasks and monitors their execution
 
 Architecture Diagrams
 ---------------------
@@ -118,26 +121,22 @@ finally with more isolated security perimeters.
 
 The meaning of the different connection types in the diagrams below is as follows:
 
-* **brown solid lines** represent *DAG files* submission and synchronization
+* **brown solid lines** represent *Dag bundles* submission and synchronization
 * **blue solid lines** represent deploying and accessing *installed packages* and *plugins*
 * **black dashed lines** represent control flow of workers by the *scheduler* (via executor)
 * **black solid lines** represent accessing the UI to manage execution of the workflows
-* **red dashed lines** represent accessing the *metadata database* by all components
+* **red dashed lines** represent accessing the *metadata database*
+* **green solid lines** represent *workers* communicating with the *API server* through the *Execution API*
 
 .. _overview-basic-airflow-architecture:
-
-..
-  TODO AIP-66 / AIP-72: These example architectures and diagrams need to be updated to reflect AF3 changes
-  like bundles, required DAG processor, execution api, etc.
 
 Basic Airflow deployment
 ........................
 
 This is the simplest deployment of Airflow, usually operated and managed on a single
 machine. Such a deployment usually uses the LocalExecutor, where the *scheduler* and the *workers* are in
-the same Python process and the *DAG files* are read directly from the local filesystem by the *scheduler*.
-The *webserver* runs on the same machine as the *scheduler*. There is no *triggerer* component, which
-means that task deferral is not possible.
+the same Python process. The *Dag processor* runs on the same machine, reads Dag files from the *Dag bundle* and serializes them into the *metadata database*
+for the *scheduler* to read. The *API server* runs on the same machine as the *scheduler*.
 
 Such an installation typically does not separate user roles - deployment, configuration, operation, authoring
 and maintenance are all done by the same person and there are no security perimeters between the components.
@@ -157,54 +156,80 @@ and where various roles of users are introduced - *Deployment Manager*, **Dag au
 **Operations User**. You can read more about those various roles in the :doc:`/security/security_model`.
 
 In the case of a distributed deployment, it is important to consider the security aspects of the components.
-The *webserver* does not have access to the *DAG files* directly. The code in the ``Code`` tab of the
-UI is read from the *metadata database*. The *webserver* cannot execute any code submitted by the
+The *API server* does not have access to the *Dag bundles* directly. The code in the ``Code`` tab of the
+UI is read from the *metadata database*. The *API server* cannot execute any code submitted by the
 **Dag author**. It can only execute code that is installed as an *installed package* or *plugin* by
 the **Deployment Manager**. The **Operations User** only has access to the UI and can only trigger
-dags and tasks, but cannot author dags.
+Dags and tasks, but cannot author Dags.
 
-The *DAG files* need to be synchronized between all the components that use them - *scheduler*,
-*triggerer* and *workers*. The *DAG files* can be synchronized by various mechanisms - typical
-ways how dags can be synchronized are described in :doc:`helm-chart:manage-dag-files` of our
-Helm Chart documentation. Helm chart is one of the ways how to deploy Airflow in K8S cluster.
+The *Dag processor*, and *workers* all need access to the *Dag bundles*. The *scheduler* and *triggerer* read from the *metadata database* and do not require direct access to *Dag bundles*.
+In a distributed deployment, the *workers* get a specific *Dag bundle* version defined by the *scheduler* when executing a task.
+Typical ways to
+configure DAG bundle backends are described in :doc:`/administration-and-deployment/dag-bundles`.
+Helm chart is one of the ways how to deploy Airflow in K8S cluster.
 
 .. image:: ../img/diagram_distributed_airflow_architecture.png
 
 .. _overview-separate-dag-processing-airflow-architecture:
 
-Separate DAG processing architecture
+Separate Dag processing architecture
 ....................................
 
-In a more complex installation where security and isolation are important, you'll also see the
-standalone *dag processor* component that allows to separate *scheduler* from accessing *DAG files*.
-This is suitable if the deployment focus is on isolation between parsed tasks. While Airflow does not yet
-support full multi-tenant features, it can be used to make sure that **Dag author** provided code is never
-executed in the context of the scheduler.
+The *Dag processor* is a required component in all Airflow 3 deployments. It always runs as a standalone process, ensuring the *scheduler* never has direct access
+to *Dag bundles* and cannot execute code provided by a **Dag author**. While Airflow does not
+yet support full multi-tenant features, this separation ensures that **Dag author** provided
+code is never executed in the context of the *scheduler*.
 
 .. image:: ../img/diagram_dag_processor_airflow_architecture.png
 
 .. note::
 
-    When DAG file is changed there can be cases where the scheduler and the worker will see different
-    versions of the DAG until both components catch up. You can avoid the issue by making sure dag is
-    deactivated during deployment and reactivate once finished. If needed, the cadence of sync and scan
-    of DAG folder can be configured. Please make sure you really know what you are doing if you change
-    the configurations.
+    When using the default local disk *Dag bundle* backend, which does not support
+    versioning, there can be cases where the *Dag processor* and *workers* see different
+    versions of a Dag until both catch up to the latest files. Versioned *Dag bundle*
+    backends (such as Git) address this by allowing the *scheduler* to pin a specific
+    bundle version when dispatching each task. If needed, the cadence of sync and scan
+    of the *Dag bundle* can be configured.
+
+.. _overview-task-execution-architecture:
+
+Task execution architecture
+----------------------------
+
+The diagrams above show how Airflow's components are *deployed*.
+This section covers what you should expect to be running on a *worker* while tasks execute, so you can size workers for the memory and start-up cost that each concurrent task instance adds.
+
+A *worker* never runs task code in its own process.
+For every task instance it starts a **new subprocess**, supervises it, and tears it down once the task instance finishes.
+That is true whatever language the task is written in — only the kind of subprocess differs:
+
+* **Python** — a forked Python interpreter.
+* **Java** — a brand-new JVM instance.
+* **Go** — a brand-new process of the compiled task binary.
+
+.. image:: ../img/diagram_task_execution_architecture.png
+
+Nothing is pooled or reused between task instances, so *N* concurrent task instances cost *N* subprocesses plus anything the task code itself spawns.
+Sizing a worker therefore means budgeting for the peak number of task instances it runs at once, not for the worker process alone.
+
+The worker process is also the only side that holds the task's short-lived credentials and talks to the *Execution API*, so the subprocess running the task code never reaches the metadata database directly, in any language.
+
+For how the worker drives each runtime internally — the wire protocol and sequence diagrams — see the `task execution architecture developer guide <https://github.com/apache/airflow/blob/main/contributing-docs/31_task_execution_architecture.rst>`_.
 
 .. _overview:workloads:
 
 Workloads
 ---------
 
-A DAG runs through a series of :doc:`tasks`, and there are three common types of task you will see:
+A Dag runs through a series of :doc:`tasks`, and there are three common types of task you will see:
 
-* :doc:`operators`, predefined tasks that you can string together quickly to build most parts of your dags.
+* :doc:`operators`, predefined tasks that you can string together quickly to build most parts of your Dags.
 
 * :doc:`sensors`, a special subclass of Operators which are entirely about waiting for an external event to happen.
 
 * A :doc:`taskflow`-decorated ``@task``, which is a custom Python function packaged up as a Task.
 
-Internally, these are all actually subclasses of Airflow's ``BaseOperator``, and the concepts of Task and Operator are somewhat interchangeable, but it's useful to think of them as separate concepts - essentially, Operators and Sensors are *templates*, and when you call one in a DAG file, you're making a Task.
+Internally, these are all actually subclasses of Airflow's ``BaseOperator``, and the concepts of Task and Operator are somewhat interchangeable, but it's useful to think of them as separate concepts - essentially, Operators and Sensors are *templates*, and when you call one in a Dag file, you're making a Task.
 
 
 Control Flow
@@ -212,7 +237,7 @@ Control Flow
 
 :doc:`dags` are designed to be run many times, and multiple runs of them can happen in parallel. Dags are parameterized, always including an interval they are "running for" (the :ref:`data interval <data-interval>`), but with other optional parameters as well.
 
-:doc:`tasks` have dependencies declared on each other. You'll see this in a DAG either using the ``>>`` and ``<<`` operators::
+:doc:`tasks` have dependencies declared on each other. You'll see this in a Dag either using the ``>>`` and ``<<`` operators::
 
     first_task >> [second_task, third_task]
     fourth_task << third_task
@@ -232,17 +257,17 @@ To pass data between tasks you have three options:
 
 * TaskFlow API automatically passes data between tasks via implicit :doc:`xcoms`
 
-Airflow sends out Tasks to run on Workers as space becomes available, so there's no guarantee all the tasks in your DAG will run on the same worker or the same machine.
+Airflow sends out Tasks to run on Workers as space becomes available, so there's no guarantee all the tasks in your Dag will run on the same worker or the same machine.
 
-As you build out your dags, they are likely to get very complex, so Airflow provides several mechanisms for making this more sustainable, example :ref:`concepts:taskgroups` let you visually group tasks in the UI.
+As you build out your Dags, they are likely to get very complex, so Airflow provides several mechanisms for making this more sustainable, example :ref:`concepts:taskgroups` let you visually group tasks in the UI.
 
 There are also features for letting you easily pre-configure access to a central resource, like a datastore, in the form of :doc:`../authoring-and-scheduling/connections`, and for limiting concurrency, via :doc:`../administration-and-deployment/pools`.
 
 User interface
 --------------
 
-Airflow comes with a user interface that lets you see what dags and their tasks are doing, trigger runs of dags, view logs, and do some limited debugging and resolution of problems with your dags.
+Airflow comes with a user interface that lets you see what Dags and their tasks are doing, trigger runs of Dags, view logs, and do some limited debugging and resolution of problems with your Dags.
 
-.. image:: ../img/ui-dark/dags.png
+.. image:: ../img/ui-light/dags.png
 
-It's generally the best way to see the status of your Airflow installation as a whole, as well as diving into individual dags to see their layout, the status of each task, and the logs from each task.
+It's generally the best way to see the status of your Airflow installation as a whole, as well as diving into individual Dags to see their layout, the status of each task, and the logs from each task.

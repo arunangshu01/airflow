@@ -24,51 +24,37 @@
 Apache Kafka Message Queue
 ==========================
 
-
-
 Apache Kafka Queue Provider
 ---------------------------
 
 Implemented by :class:`~airflow.providers.apache.kafka.queues.kafka.KafkaMessageQueueProvider`
 
 
-The Apache Kafka Queue Provider is a message queue provider that uses
+The Apache Kafka Queue Provider is a :class:`~airflow.providers.common.messaging.providers.base_provider.BaseMessageQueueProvider` that uses
 Apache Kafka as the underlying message queue system.
-It allows you to send and receive messages using Kafka topics in your Airflow workflows.
-The provider supports Kafka topics and provides features for consuming and processing
-messages from Kafka brokers.
+It allows you to send and receive messages using Kafka topics in your Airflow workflows with :class:`~airflow.providers.common.messaging.triggers.msg_queue.MessageQueueTrigger` common message queue interface.
 
-The queue must be matching this regex:
 
-.. exampleinclude:: /../src/airflow/providers/apache/kafka/queues/kafka.py
-    :language: python
-    :dedent: 0
-    :start-after: [START queue_regexp]
-    :end-before: [END queue_regexp]
+* It uses ``kafka`` as scheme for identifying Kafka queues.
+* For parameter definitions take a look at :class:`~airflow.providers.apache.kafka.triggers.await_message.AwaitMessageTrigger`.
 
-Queue URI Format:
+.. code-block:: python
 
-.. code-block:: text
+    from airflow.providers.common.messaging.triggers.msg_queue import MessageQueueTrigger
+    from airflow.sdk import Asset, AssetWatcher
 
-    kafka://<broker>/<topic_list>
+    trigger = MessageQueueTrigger(
+        scheme="kafka",
+        # Additional Kafka AwaitMessageTrigger parameters as needed
+        topics=["my_topic"],
+        apply_function="module.apply_function",
+        bootstrap_servers="localhost:9092",
+    )
 
-Where:
+    asset = Asset("kafka_queue_asset", watchers=[AssetWatcher(name="kafka_watcher", trigger=trigger)])
 
-- ``broker``: Kafka brokers (hostname:port)
-- ``topic_list``: Comma-separated list of Kafka topics to consume messages from
-
-The ``queue`` parameter is used to configure the underlying
-:class:`~airflow.providers.apache.kafka.triggers.await_message.AwaitMessageTrigger` class and
-passes all kwargs directly to the trigger constructor, if provided.
-The ``apply_function`` kwarg is **required**.
-
-Topics can also be specified via the Queue URI instead of the ``topics`` kwarg. The provider will extract topics from the URI as follows:
-
-.. exampleinclude:: /../src/airflow/providers/apache/kafka/queues/kafka.py
-    :language: python
-    :dedent: 0
-    :start-after: [START extract_topics]
-    :end-before: [END extract_topics]
+For a complete example, see:
+:mod:`tests.system.common.messaging.kafka_message_queue_trigger`
 
 
 .. _howto/triggers:KafkaMessageQueueTrigger:
@@ -83,7 +69,7 @@ Inherited from :class:`~airflow.providers.common.messaging.triggers.msg_queue.Me
 Wait for a message in a queue
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Below is an example of how you can configure an Airflow DAG to be triggered by a message in Apache Kafka.
+Below is an example of how you can configure an Airflow Dag to be triggered by a message in Apache Kafka.
 
 .. exampleinclude:: /../tests/system/apache/kafka/example_dag_kafka_message_queue_trigger.py
     :language: python
@@ -93,14 +79,59 @@ Below is an example of how you can configure an Airflow DAG to be triggered by a
 
 How it works
 ------------
+
 1. **Kafka Message Queue Trigger**: The ``KafkaMessageQueueTrigger`` listens for messages from Apache Kafka Topic(s).
 
 2. **Asset and Watcher**: The ``Asset`` abstracts the external entity, the Kafka queue in this example.
 The ``AssetWatcher`` associate a trigger with a name. This name helps you identify which trigger is associated to which
 asset.
 
-3. **Event-Driven DAG**: Instead of running on a fixed schedule, the DAG executes when the asset receives an update
+3. **Event-Driven Dag**: Instead of running on a fixed schedule, the Dag executes when the asset receives an update
 (e.g., a new message in the queue).
 
 For how to use the trigger, refer to the documentation of the
 :ref:`Messaging Trigger <howto/trigger:MessageQueueTrigger>`
+
+.. _howto/triggers:KafkaApplyFunction:
+
+The ``apply_function``
+----------------------
+
+The ``apply_function`` is applied to every message polled from the Kafka topic(s). If it returns a truthy
+value, that value is used as the payload of the ``TriggerEvent``. Otherwise, the trigger keeps polling.
+It is required when using the Kafka queue provider, while the Kafka sensors also accept ``None``, in which
+case the raw message value (decoded as UTF-8) is used as the event payload.
+
+The function must be passed as a string in Python dot notation, for example
+``"my_package.my_module.my_function"``, not as the function object, because trigger arguments are
+serialized to the metadata database. The function is imported in the triggerer at runtime, so the module
+must be importable there, and changes to the function require a triggerer restart.
+
+Additional arguments can be passed using ``apply_function_args`` and ``apply_function_kwargs``. The message
+is always passed as the last positional argument:
+
+.. code-block:: python
+
+    # my_package/my_module.py
+    import json
+
+    from confluent_kafka import Message
+
+
+    def my_function(prefix: str, message: Message, threshold: int = 0) -> str | None:
+        val = json.loads(message.value())
+        if val["amount"] > threshold:
+            return f"{prefix}{val}"
+
+.. code-block:: python
+
+    # In your Dag file
+    from airflow.providers.common.messaging.triggers.msg_queue import MessageQueueTrigger
+
+    trigger = MessageQueueTrigger(
+        scheme="kafka",
+        topics=["my_topic"],
+        apply_function="my_package.my_module.my_function",
+        apply_function_args=["received:"],
+        apply_function_kwargs={"threshold": 100},
+    )

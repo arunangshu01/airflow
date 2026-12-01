@@ -61,9 +61,7 @@ apache-airflow-providers-facebook package
 `Facebook Ads <https://www.facebook.com/about/ads>`__
 
 
-Release: 3.8.2
-
-Release Date: ``|PypiReleaseDate|``
+Release: 3.9.6
 
 Provider package
 ----------------
@@ -74,18 +72,28 @@ All classes for this package are included in the ``airflow.providers.facebook`` 
 Installation
 ------------
 
-You can install this package on top of an existing Airflow 2 installation via
+You can install this package on top of an existing Airflow installation via
 ``pip install apache-airflow-providers-facebook``.
 For the minimum Airflow version supported, see ``Requirements`` below.
 
 Requirements
 ------------
 
-The minimum Apache Airflow version supported by this provider distribution is ``2.10.0``.
+The minimum Apache Airflow version supported by this provider distribution is ``2.11.0``.
 
-=====================  ==================
-PIP package            Version required
-=====================  ==================
-``apache-airflow``     ``>=2.10.0``
-``facebook-business``  ``>=22.0.0``
-=====================  ==================
+==========================================  ==================
+PIP package                                 Version required
+==========================================  ==================
+``apache-airflow``                          ``>=2.11.0``
+``apache-airflow-providers-common-compat``  ``>=1.10.1``
+``facebook-business``                       ``>=22.0.0``
+==========================================  ==================
+
+Downloading official packages
+-----------------------------
+
+You can download officially released packages and verify their checksums and signatures from the
+`Official Apache Download site <https://downloads.apache.org/airflow/providers/>`_
+
+* `The apache-airflow-providers-facebook 3.9.6 sdist package <https://downloads.apache.org/airflow/providers/apache_airflow_providers_facebook-3.9.6.tar.gz>`_ (`asc <https://downloads.apache.org/airflow/providers/apache_airflow_providers_facebook-3.9.6.tar.gz.asc>`__, `sha512 <https://downloads.apache.org/airflow/providers/apache_airflow_providers_facebook-3.9.6.tar.gz.sha512>`__)
+* `The apache-airflow-providers-facebook 3.9.6 wheel package <https://downloads.apache.org/airflow/providers/apache_airflow_providers_facebook-3.9.6-py3-none-any.whl>`_ (`asc <https://downloads.apache.org/airflow/providers/apache_airflow_providers_facebook-3.9.6-py3-none-any.whl.asc>`__, `sha512 <https://downloads.apache.org/airflow/providers/apache_airflow_providers_facebook-3.9.6-py3-none-any.whl.sha512>`__)

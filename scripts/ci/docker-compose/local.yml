@@ -94,8 +94,11 @@ services:
         source: ../../../generated
         target: /opt/airflow/generated
       - type: bind
-        source: ../../../helm-tests
-        target: /opt/airflow/helm-tests
+        source: ../../../go-sdk
+        target: /opt/airflow/go-sdk
+      - type: bind
+        source: ../../../java-sdk
+        target: /opt/airflow/java-sdk
       - type: bind
         source: ../../../kubernetes-tests
         target: /opt/airflow/kubernetes-tests
@@ -108,6 +111,9 @@ services:
       - type: bind
         source: ../../../providers-summary-docs
         target: /opt/airflow/providers-summary-docs
+      - type: bind
+        source: ../../../registry
+        target: /opt/airflow/registry
       - type: bind
         source: ../../../pyproject.toml
         target: /opt/airflow/pyproject.toml
@@ -123,7 +129,18 @@ services:
       - type: bind
         source: ../../../task-sdk
         target: /opt/airflow/task-sdk
+      - type: bind
+        source: ../../../ts-sdk
+        target: /opt/airflow/ts-sdk
         # END automatically generated volumes from VOLUMES_FOR_SELECTED_MOUNTS in docker_command_utils.py
 volumes:
   root-airflow-volume:
+    labels:
+      org.apache.airflow.breeze: "true"
+      org.apache.airflow.breeze.worktree: "${BREEZE_WORKTREE_PATH:-}"
+      org.apache.airflow.breeze.host: "${BREEZE_HOST_ID:-}"
   airflow-cache-volume:
+    labels:
+      org.apache.airflow.breeze: "true"
+      org.apache.airflow.breeze.worktree: "${BREEZE_WORKTREE_PATH:-}"
+      org.apache.airflow.breeze.host: "${BREEZE_HOST_ID:-}"

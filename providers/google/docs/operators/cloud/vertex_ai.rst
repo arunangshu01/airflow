@@ -20,11 +20,111 @@ Google Cloud VertexAI Operators
 
 The `Google Cloud VertexAI <https://cloud.google.com/vertex-ai/docs>`__
 brings AutoML and AI Platform together into a unified API, client library, and user
-interface. AutoML lets you train models on image, tabular, text, and video datasets
+interface. AutoML lets you train models on image, tabular, and text datasets
 without writing code, while training in AI Platform lets you run custom training code.
 With Vertex AI, both AutoML training and custom training are available options.
 Whichever option you choose for training, you can save models, deploy models, and
 request predictions with Vertex AI.
+
+Managing Agent Engines
+^^^^^^^^^^^^^^^^^^^^^^
+
+The operators below manage `Vertex AI Agent Engine
+<https://docs.cloud.google.com/vertex-ai/generative-ai/docs/agent-engine/overview>`__ resources.
+
+To create a Vertex AI Agent Engine you can use
+:class:`~airflow.providers.google.cloud.operators.vertex_ai.agent_engine.CreateAgentEngineOperator`.
+
+.. exampleinclude:: /../../google/tests/system/google/cloud/vertex_ai/example_vertex_ai_agent_engine.py
+    :language: python
+    :dedent: 4
+    :start-after: [START how_to_cloud_vertex_ai_create_agent_engine_operator]
+    :end-before: [END how_to_cloud_vertex_ai_create_agent_engine_operator]
+
+To get an Agent Engine you can use
+:class:`~airflow.providers.google.cloud.operators.vertex_ai.agent_engine.GetAgentEngineOperator`.
+
+.. exampleinclude:: /../../google/tests/system/google/cloud/vertex_ai/example_vertex_ai_agent_engine.py
+    :language: python
+    :dedent: 4
+    :start-after: [START how_to_cloud_vertex_ai_get_agent_engine_operator]
+    :end-before: [END how_to_cloud_vertex_ai_get_agent_engine_operator]
+
+To query a Reasoning Engine synchronously you can use
+:class:`~airflow.providers.google.cloud.operators.vertex_ai.agent_engine.RunReasoningEngineQueryOperator`.
+The operator calls the public ``query_reasoning_engine`` GAPIC method and returns
+the serialized response without using Google Cloud Storage.
+
+.. exampleinclude:: /../../google/tests/system/google/cloud/vertex_ai/example_vertex_ai_agent_engine.py
+    :language: python
+    :dedent: 4
+    :start-after: [START how_to_cloud_vertex_ai_run_reasoning_engine_query_operator]
+    :end-before: [END how_to_cloud_vertex_ai_run_reasoning_engine_query_operator]
+
+To run a query job on an Agent Engine you can use
+:class:`~airflow.providers.google.cloud.operators.vertex_ai.agent_engine.RunQueryJobOperator`.
+The operator uses the public ``run_query_job`` SDK method. The ``config`` parameter
+can include ``query`` and ``output_gcs_uri``. The SDK writes query input and output
+through Google Cloud Storage. By default, the operator waits for the query job to
+complete and returns the serialized query job result. Set ``retrieve_result`` to
+``True`` in ``check_config`` to return the query job result from Google Cloud Storage.
+
+.. exampleinclude:: /../../google/tests/system/google/cloud/vertex_ai/example_vertex_ai_agent_engine.py
+    :language: python
+    :dedent: 4
+    :start-after: [START how_to_cloud_vertex_ai_run_query_job_operator]
+    :end-before: [END how_to_cloud_vertex_ai_run_query_job_operator]
+
+The same operation can be performed in the deferrable mode.
+
+.. exampleinclude:: /../../google/tests/system/google/cloud/vertex_ai/example_vertex_ai_agent_engine.py
+    :language: python
+    :dedent: 4
+    :start-after: [START how_to_cloud_vertex_ai_run_query_job_operator_deferrable]
+    :end-before: [END how_to_cloud_vertex_ai_run_query_job_operator_deferrable]
+
+To let an agent running under Common AI's ``AgentOperator`` consult an Agent Engine as one of
+its tools, use
+:class:`~airflow.providers.google.cloud.hooks.vertex_ai.agent_engine.AgentEngineHook`.
+It implements the Common AI managed-agent contract over ``query_reasoning_engine``, so
+``hook.agent(resource_name)`` can be passed to a ``ManagedAgentToolset`` or combined with agents
+on other clouds in a ``FailoverManagedAgentClient``. The hook needs the ``common.ai`` extra of
+this provider, which installs ``apache-airflow-providers-common-ai`` and therefore requires
+Airflow 3. The agent is the engine's full resource name,
+``projects/P/locations/L/reasoningEngines/ID``, so one hook reaches engines in several projects
+and regions. A prompt is sent under ``input`` to the engine's ``query`` method; ``input_key`` and
+``class_method`` in ``vendor_options`` change that per request. A mapping output with a string ``output`` field is the answer text, and
+any other output is returned as JSON. Query *jobs* remain the domain of ``RunQueryJobOperator``,
+which can defer.
+
+.. code-block:: python
+
+    from airflow.providers.common.ai.toolsets import ManagedAgentToolset
+    from airflow.providers.google.cloud.hooks.vertex_ai.agent_engine import AgentEngineHook
+
+    analyst = AgentEngineHook(gcp_conn_id="google_cloud_default").agent(
+        "projects/my-project/locations/us-central1/reasoningEngines/1234567890"
+    )
+    toolset = ManagedAgentToolset(analyst, tool_name="ask_analyst", description="Answers revenue questions.")
+
+To update an Agent Engine you can use
+:class:`~airflow.providers.google.cloud.operators.vertex_ai.agent_engine.UpdateAgentEngineOperator`.
+
+.. exampleinclude:: /../../google/tests/system/google/cloud/vertex_ai/example_vertex_ai_agent_engine.py
+    :language: python
+    :dedent: 4
+    :start-after: [START how_to_cloud_vertex_ai_update_agent_engine_operator]
+    :end-before: [END how_to_cloud_vertex_ai_update_agent_engine_operator]
+
+To delete an Agent Engine you can use
+:class:`~airflow.providers.google.cloud.operators.vertex_ai.agent_engine.DeleteAgentEngineOperator`.
+By default, the operator waits until the delete operation completes.
+
+.. exampleinclude:: /../../google/tests/system/google/cloud/vertex_ai/example_vertex_ai_agent_engine.py
+    :language: python
+    :dedent: 4
+    :start-after: [START how_to_cloud_vertex_ai_delete_agent_engine_operator]
+    :end-before: [END how_to_cloud_vertex_ai_delete_agent_engine_operator]
 
 Creating Datasets
 ^^^^^^^^^^^^^^^^^
@@ -212,12 +312,11 @@ If you wish to delete a Custom Training Job you can use
 Creating an AutoML Training Jobs
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-To create a Google Vertex AI Auto ML training jobs you have five operators
+To create a Google Vertex AI Auto ML training jobs you have four operators
 :class:`~airflow.providers.google.cloud.operators.vertex_ai.auto_ml.CreateAutoMLForecastingTrainingJobOperator`
 :class:`~airflow.providers.google.cloud.operators.vertex_ai.auto_ml.CreateAutoMLImageTrainingJobOperator`
 :class:`~airflow.providers.google.cloud.operators.vertex_ai.auto_ml.CreateAutoMLTabularTrainingJobOperator`
 :class:`~airflow.providers.google.cloud.operators.vertex_ai.generative_model.SupervisedFineTuningTrainOperator`
-:class:`~airflow.providers.google.cloud.operators.vertex_ai.auto_ml.CreateAutoMLVideoTrainingJobOperator`
 Each of them will wait for the operation to complete. The results of each operator will be a model
 which was trained by user using these operators.
 
@@ -239,7 +338,7 @@ How to run AutoML Image Training Job
 Before start running this Job you must prepare and create ``Image`` dataset. After that you should
 put dataset id to ``dataset_id`` parameter in operator.
 
-.. exampleinclude:: /../../google/tests/system/google/cloud/vertex_ai/example_vertex_ai_auto_ml_image_training.py
+.. exampleinclude:: /../../google/tests/system/google/cloud/vertex_ai/example_vertex_ai_endpoint.py
     :language: python
     :dedent: 4
     :start-after: [START how_to_cloud_vertex_ai_create_auto_ml_image_training_job_operator]
@@ -264,37 +363,6 @@ put dataset id to ``dataset_id`` parameter in operator.
     :dedent: 4
     :start-after: [START how_to_cloud_vertex_ai_create_auto_ml_tabular_training_job_operator]
     :end-before: [END how_to_cloud_vertex_ai_create_auto_ml_tabular_training_job_operator]
-
-How to run AutoML Video Training Job
-:class:`~airflow.providers.google.cloud.operators.vertex_ai.auto_ml.CreateAutoMLVideoTrainingJobOperator`
-
-Before start running this Job you must prepare and create ``Video`` dataset. After that you should
-put dataset id to ``dataset_id`` parameter in operator.
-
-.. exampleinclude:: /../../google/tests/system/google/cloud/vertex_ai/example_vertex_ai_auto_ml_video_training.py
-    :language: python
-    :dedent: 4
-    :start-after: [START how_to_cloud_vertex_ai_create_auto_ml_video_training_job_operator]
-    :end-before: [END how_to_cloud_vertex_ai_create_auto_ml_video_training_job_operator]
-
-Additionally, you can create new version of existing AutoML Video Training Job. In this case, the result will be new
-version of existing Model instead of new Model created in Model Registry. This can be done by specifying
-``parent_model`` parameter when running  AutoML Video Training Job.
-
-.. exampleinclude:: /../../google/tests/system/google/cloud/vertex_ai/example_vertex_ai_auto_ml_video_training.py
-    :language: python
-    :dedent: 4
-    :start-after: [START how_to_cloud_vertex_ai_create_auto_ml_video_training_job_v2_operator]
-    :end-before: [END how_to_cloud_vertex_ai_create_auto_ml_video_training_job_v2_operator]
-
-Also you can use vertex_ai AutoML model for video tracking.
-
-.. exampleinclude:: /../../google/tests/system/google/cloud/vertex_ai/example_vertex_ai_auto_ml_video_tracking.py
-    :language: python
-    :dedent: 4
-    :start-after: [START how_to_cloud_vertex_ai_create_auto_ml_video_tracking_job_operator]
-    :end-before: [END how_to_cloud_vertex_ai_create_auto_ml_video_tracking_job_operator]
-
 
 You can get a list of AutoML Training Jobs using
 :class:`~airflow.providers.google.cloud.operators.vertex_ai.auto_ml.ListAutoMLTrainingJobOperator`.
@@ -590,76 +658,16 @@ To get a pipeline job list you can use
 Interacting with Generative AI
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-To generate text embeddings you can use
-:class:`~airflow.providers.google.cloud.operators.vertex_ai.generative_model.TextEmbeddingModelGetEmbeddingsOperator`.
-The operator returns the model's response in :ref:`XCom <concepts:xcom>` under ``model_response`` key.
-
-.. exampleinclude:: /../../google/tests/system/google/cloud/vertex_ai/example_vertex_ai_generative_model.py
-    :language: python
-    :dedent: 4
-    :start-after: [START how_to_cloud_vertex_ai_text_embedding_model_get_embeddings_operator]
-    :end-before: [END how_to_cloud_vertex_ai_text_embedding_model_get_embeddings_operator]
-
-To generate content with a generative model you can use
-:class:`~airflow.providers.google.cloud.operators.vertex_ai.generative_model.GenerativeModelGenerateContentOperator`.
-The operator returns the model's response in :ref:`XCom <concepts:xcom>` under ``model_response`` key.
-
-.. exampleinclude:: /../../google/tests/system/google/cloud/vertex_ai/example_vertex_ai_generative_model.py
-    :language: python
-    :dedent: 4
-    :start-after: [START how_to_cloud_vertex_ai_generative_model_generate_content_operator]
-    :end-before: [END how_to_cloud_vertex_ai_generative_model_generate_content_operator]
-
-To run a supervised fine tuning job you can use
-:class:`~airflow.providers.google.cloud.operators.vertex_ai.generative_model.SupervisedFineTuningTrainOperator`.
-The operator returns the tuned model's endpoint name in :ref:`XCom <concepts:xcom>` under ``tuned_model_endpoint_name`` key.
-
-.. exampleinclude:: /../../google/tests/system/google/cloud/vertex_ai/example_vertex_ai_generative_model_tuning.py
-    :language: python
-    :dedent: 4
-    :start-after: [START how_to_cloud_vertex_ai_supervised_fine_tuning_train_operator]
-    :end-before: [END how_to_cloud_vertex_ai_supervised_fine_tuning_train_operator]
-
-
-To calculates the number of input tokens before sending a request to the Gemini API you can use:
-:class:`~airflow.providers.google.cloud.operators.vertex_ai.generative_model.CountTokensOperator`.
-The operator returns the total tokens in :ref:`XCom <concepts:xcom>` under ``total_tokens`` key.
-
-.. exampleinclude:: /../../google/tests/system/google/cloud/vertex_ai/example_vertex_ai_generative_model.py
-    :language: python
-    :dedent: 4
-    :start-after: [START how_to_cloud_vertex_ai_count_tokens_operator]
-    :end-before: [END how_to_cloud_vertex_ai_count_tokens_operator]
-
 To evaluate a model you can use
 :class:`~airflow.providers.google.cloud.operators.vertex_ai.generative_model.RunEvaluationOperator`.
 The operator returns the evaluation summary metrics in :ref:`XCom <concepts:xcom>` under ``summary_metrics`` key.
 
-.. exampleinclude:: /../../google/tests/system/google/cloud/vertex_ai/example_vertex_ai_generative_model.py
+.. exampleinclude:: /../../google/tests/system/google/cloud/gen_ai/example_gen_ai_generative_model.py
     :language: python
     :dedent: 4
     :start-after: [START how_to_cloud_vertex_ai_run_evaluation_operator]
     :end-before: [END how_to_cloud_vertex_ai_run_evaluation_operator]
 
-To create cached content you can use
-:class:`~airflow.providers.google.cloud.operators.vertex_ai.generative_model.CreateCachedContentOperator`.
-The operator returns the cached content resource name in :ref:`XCom <concepts:xcom>` under ``return_value`` key.
-
-.. exampleinclude:: /../../google/tests/system/google/cloud/vertex_ai/example_vertex_ai_generative_model.py
-    :language: python
-    :dedent: 4
-    :start-after: [START how_to_cloud_vertex_ai_create_cached_content_operator]
-    :end-before: [END how_to_cloud_vertex_ai_create_cached_content_operator]
-
-To generate a response from cached content you can use
-:class:`~airflow.providers.google.cloud.operators.vertex_ai.generative_model.GenerateFromCachedContentOperator`.
-The operator returns the cached content response in :ref:`XCom <concepts:xcom>` under ``return_value`` key.
-
-.. exampleinclude:: /../../google/tests/system/google/cloud/vertex_ai/example_vertex_ai_generative_model.py
-    :language: python
-    :dedent: 4
-    :start-after: [START how_to_cloud_vertex_ai_generate_from_cached_content_operator]
-    :end-before: [END how_to_cloud_vertex_ai_generate_from_cached_content_operator]
 
 Interacting with Vertex AI Feature Store
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -667,6 +675,11 @@ Interacting with Vertex AI Feature Store
 To create feature online store you can use
 :class:`~airflow.providers.google.cloud.operators.vertex_ai.feature_store.CreateFeatureOnlineStoreOperator`.
 The operator creation results in :ref:`XCom <concepts:xcom>` under ``return_value`` key.
+
+The ``feature_online_store``, ``feature_view`` and ``data_key`` parameters of the Feature Store operators
+accept either the ``google.cloud.aiplatform_v1beta1`` message objects or equivalent dictionaries.
+Dictionaries keep ``google.cloud.aiplatform_v1beta1`` out of Dag parsing, which can otherwise
+exceed ``dagbag_import_timeout``.
 
 .. exampleinclude:: /../../google/tests/system/google/cloud/vertex_ai/example_vertex_ai_feature_store.py
     :language: python

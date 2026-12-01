@@ -30,7 +30,10 @@ def get_provider_info():
             {
                 "integration-name": "Common IO",
                 "external-doc-url": "https://filesystem-spec.readthedocs.io/en/latest/index.html",
-                "how-to-guide": ["/docs/apache-airflow-providers-common-io/operators.rst"],
+                "how-to-guide": [
+                    "/docs/apache-airflow-providers-common-io/operators.rst",
+                    "/docs/apache-airflow-providers-common-io/transfer.rst",
+                ],
                 "tags": ["software"],
             }
         ],
@@ -79,6 +82,27 @@ def get_provider_info():
                         "version_added": "1.3.0",
                         "type": "string",
                         "example": "gz",
+                        "default": "",
+                    },
+                    "state_store_objectstorage_path": {
+                        "description": "Base path on object storage for the task/asset state store backend, in URL format.\nWhen set, StateStoreObjectStorageBackend will persist task and asset state under this\nprefix, organized as <dag_id>/<run_id>/[region=<region_id>/]<task_id>/<region_index>/<key>\nfor tasks and assets/<asset_identifier>/<key> for assets.\n",
+                        "version_added": "1.8.0",
+                        "type": "string",
+                        "example": "s3://conn_id@bucket/task-state/",
+                        "default": "",
+                    },
+                    "state_store_objectstorage_threshold": {
+                        "description": "Threshold in bytes for offloading serialized state store values to object storage. 0 means\nalways offload to object storage. Any positive number means values will be offloaded\nonly when their serialized size is at least that many bytes. Must be non-negative.\n",
+                        "version_added": "1.8.0",
+                        "type": "integer",
+                        "example": "1000000",
+                        "default": "0",
+                    },
+                    "state_store_objectstorage_compression": {
+                        "description": "Compression algorithm to use when writing task/asset state store values to object storage.\nSupported algorithms are a.o.: ``gzip``, ``bz2``, ``lzma``, and ``xz``. If not specified,\nno compression will be used. The same algorithm must be available on all workers.\n",
+                        "version_added": "1.8.0",
+                        "type": "string",
+                        "example": "gzip",
                         "default": "",
                     },
                 },

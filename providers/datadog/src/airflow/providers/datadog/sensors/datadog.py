@@ -17,17 +17,16 @@
 # under the License.
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from datadog import api
 
-from airflow.exceptions import AirflowException
+from airflow.providers.common.compat.sdk import AirflowException, BaseSensorOperator
 from airflow.providers.datadog.hooks.datadog import DatadogHook
-from airflow.providers.datadog.version_compat import BaseSensorOperator
 
 if TYPE_CHECKING:
-    from airflow.providers.datadog.version_compat import Context
+    from airflow.providers.common.compat.sdk import Context
 
 
 class DatadogSensor(BaseSensorOperator):
@@ -49,6 +48,8 @@ class DatadogSensor(BaseSensorOperator):
         'pass' and False otherwise.
     :param response_check: Callable[[dict[str, Any]], bool] | None
     """
+
+    template_fields: Sequence[str] = ("datadog_conn_id",)
 
     ui_color = "#66c3dd"
 

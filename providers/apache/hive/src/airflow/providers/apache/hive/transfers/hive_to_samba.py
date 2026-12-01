@@ -24,11 +24,11 @@ from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING
 
 from airflow.providers.apache.hive.hooks.hive import HiveServer2Hook
-from airflow.providers.apache.hive.version_compat import BaseOperator, context_to_airflow_vars
+from airflow.providers.common.compat.sdk import BaseOperator, context_to_airflow_vars
 from airflow.providers.samba.hooks.samba import SambaHook
 
 if TYPE_CHECKING:
-    from airflow.utils.context import Context
+    from airflow.providers.common.compat.sdk import Context
 
 
 class HiveToSambaOperator(BaseOperator):
@@ -42,7 +42,7 @@ class HiveToSambaOperator(BaseOperator):
         :ref: `Hive Server2 thrift service connection id <howto/connection:hiveserver2>`.
     """
 
-    template_fields: Sequence[str] = ("hql", "destination_filepath")
+    template_fields: Sequence[str] = ("hql", "destination_filepath", "samba_conn_id", "hiveserver2_conn_id")
     template_ext: Sequence[str] = (
         ".hql",
         ".sql",

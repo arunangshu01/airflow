@@ -16,38 +16,121 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { useParams } from "react-router-dom";
+import { useState } from "react";
+
+import { Box } from "@chakra-ui/react";
+import { useTranslation } from "react-i18next";
+import { useParams, useSearchParams } from "react-router-dom";
 
 import { useAssetServiceGetAssetEvents, useTaskInstanceServiceGetMappedTaskInstance } from "openapi/queries";
+
 import { AssetEvents as AssetEventsTable } from "src/components/Assets/AssetEvents";
+import { useTableURLState } from "src/components/DataTable/useTableUrlState";
+import { SearchBar } from "src/components/SearchBar";
+
+import { SearchParamsKeys, type SearchParamsKeysType } from "src/constants/searchParams";
+import { useAdvancedSearch } from "src/hooks/useAdvancedSearch";
+import { useTaskInstanceCoordinates } from "src/hooks/useTaskInstanceCoordinates";
 import { isStatePending, useAutoRefresh } from "src/utils";
 
 export const AssetEvents = () => {
   const { dagId = "", mapIndex = "-1", runId = "", taskId = "" } = useParams();
+  const coordinates = useTaskInstanceCoordinates();
+  const regional = coordinates.regionId !== undefined;
+  const { NAME_PATTERN, OFFSET }: SearchParamsKeysType = SearchParamsKeys;
+  const [searchParams, setSearchParams] = useSearchParams();
+  const { t: translate } = useTranslation(["assets"]);
 
-  const { data: taskInstance } = useTaskInstanceServiceGetMappedTaskInstance({
-    dagId,
-    dagRunId: runId,
-    mapIndex: parseInt(mapIndex, 10),
-    taskId,
-  });
+  const [assetNameSearch, setAssetNameSearch] = useState(searchParams.get(NAME_PATTERN) ?? "");
+  const advancedSearch = useAdvancedSearch("asset-events");
 
-  const refetchInterval = useAutoRefresh({ dagId });
+  const parsedMapIndex = parseInt(mapIndex, 10);
 
-  const { data: assetEventsData, isLoading } = useAssetServiceGetAssetEvents(
+  const { data: taskInstance } = useTaskInstanceServiceGetMappedTaskInstance(
     {
-      sourceDagId: dagId,
-      sourceMapIndex: parseInt(mapIndex, 10),
-      sourceRunId: runId,
-      sourceTaskId: taskId,
+      ...coordinates,
+      dagId,
+      dagRunId: runId,
+      mapIndex: parsedMapIndex,
+      taskId,
     },
     undefined,
     {
-      refetchInterval: () => (isStatePending(taskInstance?.state) ? refetchInterval : false),
+      enabled: !isNaN(parsedMapIndex),
+    },
+  );
+
+  const refetchInterval = useAutoRefresh({ dagId });
+
+  const { setTableURLState, tableURLState } = useTableURLState();
+  const { pagination, sorting } = tableURLState;
+
+  const handleSearchChange = (value: string) => {
+    setAssetNameSearch(value);
+    // Reset pagination when searching
+    setTableURLState({
+      ...tableURLState,
+      pagination: { ...pagination, pageIndex: 0 },
+    });
+    if (value) {
+      searchParams.set(NAME_PATTERN, value);
+    } else {
+      searchParams.delete(NAME_PATTERN);
+    }
+    searchParams.delete(OFFSET);
+    setSearchParams(searchParams);
+  };
+
+  const handleOrderByChange = (order: string) => {
+    setTableURLState({
+      ...tableURLState,
+      sorting: [{ desc: order.startsWith("-"), id: order.startsWith("-") ? order.slice(1) : order }],
+    });
+  };
+
+  const orderBy =
+    sorting.length > 0 && sorting[0] ? [`${sorting[0].desc ? "-" : ""}${sorting[0].id}`] : ["-timestamp"];
+
+  const { data: assetEventsData, isLoading } = useAssetServiceGetAssetEvents(
+    {
+      limit: pagination.pageSize,
+      ...(advancedSearch.enabled
+        ? { namePattern: assetNameSearch || undefined }
+        : { namePrefixPattern: assetNameSearch || undefined }),
+      offset: pagination.pageIndex * pagination.pageSize,
+      orderBy,
+      sourceDagId: dagId,
+      sourceMapIndex: regional ? undefined : parseInt(mapIndex, 10),
+      sourceRunId: runId,
+      sourceTaskId: taskId,
+      sourceTaskInstanceId: regional ? taskInstance?.id : undefined,
+    },
+    undefined,
+    {
+      enabled: !regional || taskInstance !== undefined,
+      refetchInterval: () => isStatePending(taskInstance?.state) && refetchInterval,
     },
   );
 
   return (
-    <AssetEventsTable data={assetEventsData} isLoading={isLoading} titleKey="common:createdAssetEvent" />
+    <Box>
+      <Box maxWidth="500px" mb={4}>
+        <SearchBar
+          advancedSearch={advancedSearch}
+          defaultValue={assetNameSearch}
+          hotkeyDisabled
+          onChange={handleSearchChange}
+          placeholder={translate("searchPlaceholder")}
+        />
+      </Box>
+      <AssetEventsTable
+        data={assetEventsData}
+        isLoading={isLoading}
+        setOrderBy={handleOrderByChange}
+        setTableUrlState={setTableURLState}
+        tableUrlState={tableURLState}
+        titleKey="common:createdAssetEvent"
+      />
+    </Box>
   );
 };

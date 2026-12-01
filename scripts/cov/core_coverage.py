@@ -16,12 +16,7 @@
 # under the License.
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
 from cov_runner import run_tests
-
-sys.path.insert(0, str(Path(__file__).parent.resolve()))
 
 source_files = [
     "airflow-core/src/airflow/executors",
@@ -48,6 +43,7 @@ files_not_fully_covered = [
     "airflow-core/src/airflow/models/backfill.py",
     "airflow-core/src/airflow/models/base.py",
     "airflow-core/src/airflow/models/baseoperator.py",
+    "airflow-core/src/airflow/models/callback.py",
     "airflow-core/src/airflow/models/connection.py",
     "airflow-core/src/airflow/models/crypto.py",
     "airflow-core/src/airflow/models/dag.py",
@@ -65,9 +61,7 @@ files_not_fully_covered = [
     "airflow-core/src/airflow/models/renderedtifields.py",
     "airflow-core/src/airflow/models/serialized_dag.py",
     "airflow-core/src/airflow/models/taskinstance.py",
-    "airflow-core/src/airflow/models/taskinstancehistory.py",
     "airflow-core/src/airflow/models/taskinstancekey.py",
-    "airflow-core/src/airflow/models/taskmap.py",
     "airflow-core/src/airflow/models/taskmixin.py",
     "airflow-core/src/airflow/models/trigger.py",
     "airflow-core/src/airflow/models/variable.py",
@@ -116,7 +110,6 @@ files_not_fully_covered = [
     "airflow-core/src/airflow/utils/file.py",
     "airflow-core/src/airflow/utils/helpers.py",
     "airflow-core/src/airflow/utils/json.py",
-    "airflow-core/src/airflow/utils/log/action_logger.py",
     "airflow-core/src/airflow/utils/log/colored_log.py",
     "airflow-core/src/airflow/utils/log/file_processor_handler.py",
     "airflow-core/src/airflow/utils/log/file_task_handler.py",
@@ -136,7 +129,6 @@ files_not_fully_covered = [
     "airflow-core/src/airflow/utils/serve_logs.py",
     "airflow-core/src/airflow/utils/session.py",
     "airflow-core/src/airflow/utils/setup_teardown.py",
-    "airflow-core/src/airflow/utils/span_status.py",
     "airflow-core/src/airflow/utils/sqlalchemy.py",
     "airflow-core/src/airflow/utils/state.py",
     "airflow-core/src/airflow/utils/strings.py",

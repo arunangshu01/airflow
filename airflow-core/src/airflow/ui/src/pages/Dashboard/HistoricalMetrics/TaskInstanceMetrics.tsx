@@ -20,17 +20,14 @@ import { Box, Separator, Heading, HStack, Stack } from "@chakra-ui/react";
 import type { TaskInstanceState, TaskInstanceStateCount } from "openapi-gen/requests/types.gen";
 import { useTranslation } from "react-i18next";
 import { MdOutlineTask } from "react-icons/md";
-import { Link as RouterLink } from "react-router-dom";
-
-import { StateBadge } from "src/components/StateBadge";
 
 import { MetricSection } from "./MetricSection";
 
 type TaskInstanceMetricsProps = {
+  readonly countsAreLowerBounds: boolean;
   readonly endDate?: string;
   readonly startDate: string;
   readonly taskInstanceStates: TaskInstanceStateCount;
-  readonly total: number;
 };
 
 const TASK_STATES: Array<keyof TaskInstanceStateCount> = [
@@ -46,29 +43,28 @@ const TASK_STATES: Array<keyof TaskInstanceStateCount> = [
   "up_for_reschedule",
   "upstream_failed",
   "deferred",
+  "awaiting_input",
   "no_status",
 ];
 
 export const TaskInstanceMetrics = ({
+  countsAreLowerBounds,
   endDate,
   startDate,
   taskInstanceStates,
-  total,
 }: TaskInstanceMetricsProps) => {
   const { t: translate } = useTranslation();
+  const total = Object.values(taskInstanceStates).reduce((sum, count) => sum + count, 0);
+  // The total is only a lower bound when the counts are, so percentages would be wrong.
+  const isTotalTruncated = countsAreLowerBounds;
+  // "0+" would be meaningless.
+  const isLowerBound = (count: number) => countsAreLowerBounds && count > 0;
 
   return (
     <Box borderRadius={5} borderWidth={1} mt={2} p={4}>
       <HStack>
-        <RouterLink
-          to={`/task_instances?start_date=${startDate}${endDate === undefined ? "" : `&end_date=${endDate}`}`}
-        >
-          <StateBadge colorPalette="blue" fontSize="md" variant="solid">
-            <MdOutlineTask />
-            {total}
-          </StateBadge>
-        </RouterLink>
-        <Heading size="md">{translate("taskInstance", { count: total })}</Heading>
+        <MdOutlineTask />
+        <Heading size="md">{translate("taskInstance", { count: 2 })}</Heading>
       </HStack>
       <Separator my={3} />
       <Stack gap={4}>
@@ -77,7 +73,9 @@ export const TaskInstanceMetrics = ({
         ).map((state) =>
           taskInstanceStates[state] > 0 ? (
             <MetricSection
+              capped={isLowerBound(taskInstanceStates[state])}
               endDate={endDate}
+              isTotalTruncated={isTotalTruncated}
               key={state}
               kind="task_instances"
               runs={taskInstanceStates[state]}

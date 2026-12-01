@@ -24,6 +24,11 @@ CI_COMMANDS: dict[str, str | list[str]] = {
         "resource-check",
         "selective-check",
         "get-workflow-info",
+        "upgrade",
+        "set-milestone",
+        "fork-ci-reconcile",
+        "audit",
+        "approve-workflow-runs",
     ],
 }
 CI_PARAMETERS: dict[str, list[dict[str, str | list[str]]]] = {
@@ -44,6 +49,9 @@ CI_PARAMETERS: dict[str, list[dict[str, str | list[str]]]] = {
                 "--pr-labels",
                 "--default-branch",
                 "--default-constraints-branch",
+                "--platform",
+                "--selective-tests-on-push",
+                "--push-base-commit",
             ],
         },
         {
@@ -53,6 +61,7 @@ CI_PARAMETERS: dict[str, list[dict[str, str | list[str]]]] = {
                 "--github-repository",
                 "--github-actor",
                 "--github-context",
+                "--github-context-input",
             ],
         },
     ],
@@ -66,4 +75,88 @@ CI_PARAMETERS: dict[str, list[dict[str, str | list[str]]]] = {
         }
     ],
     "breeze ci resource-check": [],
+    "breeze ci upgrade": [
+        {
+            "name": "Upgrade flags",
+            "options": [
+                "--target-branch",
+                "--create-pr",
+                "--push-to-target-branch",
+                "--draft",
+                "--switch-to-base",
+                "--airflow-site",
+                "--force-k8s-schema-sync",
+                "--latest-package-managers",
+                "--github-token",
+            ],
+        },
+        {
+            "name": "Upgrade steps",
+            "options": [
+                "--autoupdate",
+                "--update-chart-dependencies",
+                "--upgrade-important-versions",
+                "--upgrade-dependency-floors",
+                "--mirror-base-images",
+                "--update-uv-lock",
+                "--k8s-schema-sync",
+            ],
+        },
+    ],
+    "breeze ci set-milestone": [
+        {
+            "name": "PR information",
+            "options": [
+                "--pr-number",
+                "--pr-title",
+                "--pr-labels",
+                "--base-branch",
+                "--merged-by",
+            ],
+        },
+        {
+            "name": "GitHub parameters",
+            "options": [
+                "--github-token",
+                "--github-repository",
+            ],
+        },
+    ],
+    "breeze ci fork-ci-reconcile": [
+        {
+            "name": "Fork CI reconcile flags",
+            "options": [
+                "--config",
+                "--output-file",
+                "--reported-file",
+                "--draft-changes-file",
+                "--run-url",
+                "--github-repository",
+            ],
+        },
+    ],
+    "breeze ci audit": [
+        {
+            "name": "Audit flags",
+            "options": [
+                "--fix",
+            ],
+        },
+    ],
+    "breeze ci approve-workflow-runs": [
+        {
+            "name": "Approval flags",
+            "options": [
+                "--max-run-age-hours",
+                "--report-only",
+            ],
+        },
+        {
+            "name": "GitHub parameters",
+            "options": [
+                "--github-token",
+                "--github-repository",
+            ],
+        },
+    ],
 }

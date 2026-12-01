@@ -29,8 +29,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import time
-import uuid
 from datetime import datetime
 from typing import Any, cast
 
@@ -54,16 +52,23 @@ from airflow.providers.google.marketing_platform.operators.campaign_manager impo
 from airflow.providers.google.marketing_platform.sensors.campaign_manager import (
     GoogleCampaignManagerReportSensor,
 )
-from airflow.utils.trigger_rule import TriggerRule
+
+try:
+    from airflow.sdk import TriggerRule
+except ImportError:
+    # Compatibility for Airflow < 3.1
+    from airflow.utils.trigger_rule import TriggerRule  # type: ignore[no-redef,attr-defined]
 
 from system.google import DEFAULT_GCP_SYSTEM_TEST_PROJECT_ID
-from tests_common.test_utils.api_client_helpers import create_airflow_connection, delete_airflow_connection
+from system.google.gcp_api_client_helpers import create_airflow_connection, delete_airflow_connection
 
 ENV_ID = os.environ.get("SYSTEM_TESTS_ENV_ID", "default")
 PROJECT_ID = os.environ.get("SYSTEM_TESTS_GCP_PROJECT") or DEFAULT_GCP_SYSTEM_TEST_PROJECT_ID
 CM360_IMPERSONATION_CHAIN = os.environ.get("IMPERSONATION_CHAIN", None)
 
 DAG_ID = "campaign_manager"
+
+IS_COMPOSER = bool(os.environ.get("COMPOSER_ENVIRONMENT", ""))
 
 SECRET_ACCOUNT_ID = "cm360_account_id"
 SECRET_DCLID = "cm360_dclid"
@@ -115,7 +120,7 @@ CONVERSION = {
     "ordinal": "0",
     "quantity": 42,
     "value": 123.4,
-    "timestampMicros": int(time.time()) * 1000000,
+    "timestampMicros": "{{ (macros.datetime.now().timestamp() * 1000000) | int }}",
     "customVariables": [
         {
             "kind": "dfareporting#customFloodlightVariable",
@@ -162,6 +167,7 @@ with DAG(
         create_airflow_connection(
             connection_id=connection_id,
             connection_conf=connection,
+            is_composer=IS_COMPOSER,
         )
 
     @task
@@ -223,7 +229,7 @@ with DAG(
     # [END howto_campaign_manager_wait_for_operation]
 
     # [START howto_campaign_manager_get_report_operator]
-    report_name = f"reports/report_{str(uuid.uuid1())}"
+    report_name = "reports/report_{{ macros.uuid.uuid1() }}"
     get_report = GoogleCampaignManagerDownloadReportOperator(
         task_id="get_report",
         profile_id=USER_PROFILE_ID,
@@ -276,7 +282,7 @@ with DAG(
 
     @task(task_id="delete_connection")
     def delete_connection(connection_id: str) -> None:
-        delete_airflow_connection(connection_id=connection_id)
+        delete_airflow_connection(connection_id=connection_id, is_composer=IS_COMPOSER)
 
     (
         # TEST SETUP
@@ -317,5 +323,5 @@ with DAG(
 
 from tests_common.test_utils.system_tests import get_test_run  # noqa: E402
 
-# Needed to run the example DAG with pytest (see: tests/system/README.md#run_via_pytest)
+# Needed to run the example DAG with pytest (see: contributing-docs/testing/system_tests.rst)
 test_run = get_test_run(dag)

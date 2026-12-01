@@ -1,5 +1,3 @@
-/* eslint-disable max-lines */
-
 /*!
  * Licensed to the Apache Software Foundation (ASF) under one
  * or more contributor license agreements.  See the NOTICE file
@@ -18,226 +16,227 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import {
-  Heading,
-  HStack,
-  Skeleton,
-  VStack,
-  Link,
-  type SelectValueChangeDetails,
-  Box,
-} from "@chakra-ui/react";
-import type { ColumnDef } from "@tanstack/react-table";
-import { useCallback, useState, useMemo } from "react";
+import { Box, Flex, HStack, Skeleton, VStack, type SelectValueChangeDetails } from "@chakra-ui/react";
 import { useTranslation } from "react-i18next";
-import { Link as RouterLink, useSearchParams } from "react-router-dom";
-import { useLocalStorage, useSessionStorage } from "usehooks-ts";
+import { LuFolderInput, LuFolderOutput } from "react-icons/lu";
+import { useSearchParams } from "react-router-dom";
+import { useLocalStorage } from "usehooks-ts";
 
 import type { DagRunState, DAGWithLatestDagRunsResponse } from "openapi/requests/types.gen";
-import DeleteDagButton from "src/components/DagActions/DeleteDagButton";
-import { FavoriteDagButton } from "src/components/DagActions/FavoriteDagButton";
-import DagRunInfo from "src/components/DagRunInfo";
+
+import { ActionBar, IconButton, Tooltip } from "src/system-components";
+
+import { DagsLayout } from "src/layouts/DagsLayout";
+
 import { DataTable } from "src/components/DataTable";
-import { ToggleTableDisplay } from "src/components/DataTable/ToggleTableDisplay";
 import type { CardDef } from "src/components/DataTable/types";
+import { SelectionProvider, useRowSelection } from "src/components/DataTable/useRowSelection";
 import { useTableURLState } from "src/components/DataTable/useTableUrlState";
 import { ErrorAlert } from "src/components/ErrorAlert";
+import {
+  pausedStateFromSearchParams,
+  pausedStateToQuery,
+} from "src/components/FilterBar/filters/pausedStateParams";
+import { PluginActionsProvider } from "src/components/PluginActions/PluginActionsContext";
 import { SearchBar } from "src/components/SearchBar";
-import { TogglePause } from "src/components/TogglePause";
-import TriggerDAGButton from "src/components/TriggerDag/TriggerDAGButton";
-import { SearchParamsKeys } from "src/constants/searchParams";
-import { DagsLayout } from "src/layouts/DagsLayout";
+
+import { DAGS_LIST_DISPLAY_KEY, DAGS_LIST_SHOW_FOLDERS_KEY } from "src/constants/localStorage";
+import { SearchParamsKeys, type SearchParamsKeysType } from "src/constants/searchParams";
+import { useAdvancedSearch } from "src/hooks/useAdvancedSearch";
+import { usePluginActions } from "src/hooks/usePluginActions";
 import { useConfig } from "src/queries/useConfig";
+import { useDagFolders } from "src/queries/useDagFolders";
+import { useDagRunStateCounts } from "src/queries/useDagRunStateCounts";
 import { useDags } from "src/queries/useDags";
+import { useRecentTaskStateCounts } from "src/queries/useRecentTaskStateCounts";
+import { formatNumber, useDocumentTitle } from "src/utils";
 
-import { DAGImportErrors } from "../Dashboard/Stats/DAGImportErrors";
+import { DagImportErrors } from "../Dashboard/Stats/DagImportErrors";
+import BulkPauseDrainDagsButton from "./BulkPauseDrainDagsButton";
+import BulkUnpauseDagsButton from "./BulkUnpauseDagsButton";
 import { DagCard } from "./DagCard";
-import { DagTags } from "./DagTags";
+import { DagFolderTree, type FolderSelection } from "./DagFolderTree";
 import { DagsFilters } from "./DagsFilters";
-import { Schedule } from "./Schedule";
+import { createColumns, getRowKey } from "./DagsListColumns";
+import { DagsListCountsProvider, useDagsListCounts, type RunStateCounts } from "./DagsListCountsContext";
 import { SortSelect } from "./SortSelect";
+import { MAX_RECENT_RUNS } from "./recentRunsLayout";
+import { usePausedDefault } from "./usePausedDefault";
 
-const createColumns = (
-  translate: (key: string, options?: Record<string, unknown>) => string,
-): Array<ColumnDef<DAGWithLatestDagRunsResponse>> => [
-  {
-    accessorKey: "is_paused",
-    cell: ({ row: { original } }) => (
-      <TogglePause
-        dagDisplayName={original.dag_display_name}
-        dagId={original.dag_id}
-        isPaused={original.is_paused}
-      />
-    ),
-    enableSorting: false,
-    header: "",
-    meta: {
-      skeletonWidth: 10,
-    },
-  },
-  {
-    accessorKey: "dag_display_name",
-    cell: ({ row: { original } }) => (
-      <Link asChild color="fg.info" fontWeight="bold">
-        <RouterLink to={`/dags/${original.dag_id}`}>{original.dag_display_name}</RouterLink>
-      </Link>
-    ),
-    header: () => translate("dagId"),
-  },
-  {
-    accessorKey: "timetable_description",
-    cell: ({ row: { original } }) => {
-      const [latestRun] = original.latest_dag_runs;
+const {
+  DAG_BUNDLE,
+  DAG_FOLDER,
+  DAG_RUN_STATE,
+  DAG_RUN_STATE_WITHIN_HOURS,
+  FAVORITE,
+  HAS_IMPORT_ERRORS,
+  LAST_DAG_RUN_STATE,
+  NAME_PATTERN,
+  NEEDS_REVIEW,
+  OFFSET,
+  OWNERS,
+  TAGS,
+  TAGS_MATCH_MODE,
+  TEAMS,
+  TIMETABLE_TYPE,
+}: SearchParamsKeysType = SearchParamsKeys;
 
-      return (
-        <Schedule
-          assetExpression={original.asset_expression}
-          dagId={original.dag_id}
-          latestRunAfter={latestRun?.run_after}
-          timetableDescription={original.timetable_description}
-          timetableSummary={original.timetable_summary}
-        />
-      );
-    },
-    enableSorting: false,
-    header: () => translate("dagDetails.schedule"),
-  },
-  {
-    accessorKey: "next_dagrun",
-    cell: ({ row: { original } }) =>
-      Boolean(original.next_dagrun_run_after) ? (
-        <DagRunInfo
-          logicalDate={original.next_dagrun_logical_date}
-          runAfter={original.next_dagrun_run_after as string}
-        />
-      ) : undefined,
-    header: () => translate("dagDetails.nextRun"),
-  },
-  {
-    accessorKey: "last_run_start_date",
-    cell: ({ row: { original } }) =>
-      original.latest_dag_runs[0] ? (
-        <Link asChild color="fg.info" fontWeight="bold">
-          <RouterLink to={`/dags/${original.dag_id}/runs/${original.latest_dag_runs[0].dag_run_id}`}>
-            <DagRunInfo
-              endDate={original.latest_dag_runs[0].end_date}
-              logicalDate={original.latest_dag_runs[0].logical_date}
-              runAfter={original.latest_dag_runs[0].run_after}
-              startDate={original.latest_dag_runs[0].start_date}
-              state={original.latest_dag_runs[0].state}
-            />
-          </RouterLink>
-        </Link>
-      ) : undefined,
-    header: () => translate("dagDetails.latestRun"),
-  },
-  {
-    accessorKey: "tags",
-    cell: ({
-      row: {
-        original: { tags },
-      },
-    }) => <DagTags hideIcon tags={tags} />,
-    enableSorting: false,
-    header: () => translate("dagDetails.tags"),
-  },
-  {
-    accessorKey: "trigger",
-    cell: ({ row: { original } }) => (
-      <TriggerDAGButton
-        dagDisplayName={original.dag_display_name}
-        dagId={original.dag_id}
-        isPaused={original.is_paused}
-        withText={false}
-      />
-    ),
-    enableSorting: false,
-    header: "",
-  },
-  {
-    accessorKey: "favorite",
-    cell: ({ row: { original } }) => <FavoriteDagButton dagId={original.dag_id} withText={false} />,
-    enableHiding: false,
-    enableSorting: false,
-    header: "",
-  },
-  {
-    accessorKey: "delete",
-    cell: ({ row: { original } }) => (
-      <DeleteDagButton dagDisplayName={original.dag_display_name} dagId={original.dag_id} withText={false} />
-    ),
-    enableSorting: false,
-    header: "",
-  },
-];
+// Both the component and the CardDef holding it are module-level constants: `flexRender` renders
+// `card` as a component type, so rebuilding either per render would remount every card on each
+// auto-refresh tick. The counts it needs come from context instead — see `DagsListCountsContext`.
+const DagCardCell = ({ row }: { readonly row: DAGWithLatestDagRunsResponse }) => {
+  const { recentTasks, runStateCounts } = useDagsListCounts();
 
-const { FAVORITE, LAST_DAG_RUN_STATE, NAME_PATTERN, OWNERS, PAUSED, TAGS, TAGS_MATCH_MODE } =
-  SearchParamsKeys;
+  return (
+    <DagCard
+      dag={row}
+      recentTasks={recentTasks}
+      runStateCounts={runStateCounts.countsByDag[row.dag_id]}
+      runStateCountsLoading={runStateCounts.isLoading}
+      stateCountLimit={runStateCounts.stateCountLimit}
+    />
+  );
+};
 
-const cardDef: CardDef<DAGWithLatestDagRunsResponse> = {
-  card: ({ row }) => <DagCard dag={row} />,
+const CARD_DEF: CardDef<DAGWithLatestDagRunsResponse> = {
+  card: DagCardCell,
   meta: {
-    customSkeleton: <Skeleton height="120px" width="100%" />,
+    customSkeleton: <Skeleton height="140px" width="100%" />,
   },
 };
 
-const DAGS_LIST_DISPLAY = "dags_list_display";
+// Extracted so the list's own tree stays within the JSX depth limit, and because the bar is a
+// self-contained thing: it only needs the selection, not the table around it.
+const BulkActionBar = ({
+  clearSelections,
+  deselectKeys,
+  open,
+  selectedCount,
+  selectedDags,
+}: {
+  readonly clearSelections: () => void;
+  readonly deselectKeys: (keys: Array<string>) => void;
+  readonly open: boolean;
+  readonly selectedCount: number;
+  readonly selectedDags: Array<DAGWithLatestDagRunsResponse>;
+}) => {
+  // Default namespace: `selected` lives in `common`, not `dags`.
+  const { i18n, t: translate } = useTranslation();
+
+  return (
+    <ActionBar.Root closeOnInteractOutside={false} open={open}>
+      <ActionBar.Content>
+        <ActionBar.SelectionTrigger>
+          {formatNumber(selectedCount, i18n.language)} {translate("selected")}
+        </ActionBar.SelectionTrigger>
+        <ActionBar.Separator />
+        <BulkPauseDrainDagsButton deselectKeys={deselectKeys} selectedDags={selectedDags} />
+        <BulkUnpauseDagsButton deselectKeys={deselectKeys} selectedDags={selectedDags} />
+        <ActionBar.CloseTrigger onClick={clearSelections} />
+      </ActionBar.Content>
+    </ActionBar.Root>
+  );
+};
+
+// While the folder drawer is open, the toggle reaches back across the gap to the drawer and shares
+// its background, so the drawer reads as opening out of the button.
+const OPEN_FOLDER_TOGGLE_PROPS = {
+  bg: "bg.muted",
+  borderEndRadius: "full",
+  borderStartRadius: 0,
+  flexShrink: 0,
+  marginStart: -4,
+  paddingStart: 4,
+  variant: "ghost",
+  width: "52px",
+} as const;
 
 export const DagsList = () => {
   const { t: translate } = useTranslation();
+
+  useDocumentTitle(translate("common:nav.dags"));
+
   const [searchParams, setSearchParams] = useSearchParams();
-  const [display, setDisplay] = useLocalStorage<"card" | "table">(DAGS_LIST_DISPLAY, "card");
-  const dagRunsLimit = display === "card" ? 14 : 1;
+  const [display, setDisplay] = useLocalStorage<"card" | "table">(DAGS_LIST_DISPLAY_KEY, "card");
+  const dagRunsLimit = display === "card" ? MAX_RECENT_RUNS : 1;
 
-  const hidePausedDagsByDefault = Boolean(useConfig("hide_paused_dags_by_default"));
-  const defaultShowPaused = hidePausedDagsByDefault ? false : undefined;
+  const multiTeamEnabled = Boolean(useConfig("multi_team"));
 
-  const showPaused = searchParams.get(PAUSED);
+  // Derived through the pill's own mapping so the query can never filter on more than the pill shows.
+  const pausedDefault = usePausedDefault();
+  const pausedState = pausedStateFromSearchParams(searchParams) ?? pausedDefault;
+  const { paused, schedulingState } = pausedStateToQuery(pausedState);
   const showFavorites = searchParams.get(FAVORITE);
+  const importErrors = searchParams.get(HAS_IMPORT_ERRORS);
 
   const lastDagRunState = searchParams.get(LAST_DAG_RUN_STATE) as DagRunState;
+  const dagRunState = searchParams.get(DAG_RUN_STATE) as DagRunState;
+  const withinHoursParam = Number(searchParams.get(DAG_RUN_STATE_WITHIN_HOURS));
+  const withinHours =
+    Number.isFinite(withinHoursParam) && withinHoursParam > 0 ? withinHoursParam : undefined;
   const selectedTags = searchParams.getAll(TAGS);
-  const selectedMatchMode = searchParams.get(TAGS_MATCH_MODE) as "all" | "any";
-  const owners = searchParams.getAll(OWNERS);
+  const selectedMatchMode = searchParams.get(TAGS_MATCH_MODE) === "all" ? "all" : "any";
+  const pendingReviews = searchParams.get(NEEDS_REVIEW);
+  const owners = searchParams.getAll(OWNERS).filter((value) => value !== "");
+  const teams = searchParams.getAll(TEAMS);
+  const timetableType = searchParams.getAll(TIMETABLE_TYPE).filter((value) => value !== "");
+  const selectedFolder = searchParams.get(DAG_FOLDER) ?? undefined;
+  const selectedBundle = searchParams.get(DAG_BUNDLE) ?? undefined;
+
+  const { folders, isLoading: foldersLoading } = useDagFolders();
+  const [showFolders, setShowFolders] = useLocalStorage<boolean>(DAGS_LIST_SHOW_FOLDERS_KEY, true);
+  // Keep the panel out of the way for flat deployments (all Dags at the bundle root). Still offer it
+  // while loading, or when a folder/bundle is selected so the user can always navigate back to "All Dags".
+  const hasFolderTree =
+    foldersLoading || folders.length > 0 || Boolean(selectedFolder) || Boolean(selectedBundle);
+  const showFolderTree = hasFolderTree && showFolders;
 
   const { setTableURLState, tableURLState } = useTableURLState();
 
   const { pagination, sorting } = tableURLState;
-  const [savedSearchPattern, setSavedSearchPattern] = useSessionStorage("dags_search_temp", "");
-  const [dagDisplayNamePattern, setDagDisplayNamePattern] = useState(
-    searchParams.get(NAME_PATTERN) ?? savedSearchPattern,
-  );
+  const dagDisplayNamePattern = searchParams.get(NAME_PATTERN) ?? "";
+  const advancedSearch = useAdvancedSearch("dags");
 
-  const [sort] = sorting;
-  const orderBy = sort ? `${sort.desc ? "-" : ""}${sort.id}` : "dag_display_name";
-
-  const columns = useMemo(() => createColumns(translate), [translate]);
+  const orderBy = sorting.length
+    ? sorting.map((sort) => `${sort.desc ? "-" : ""}${sort.id}`)
+    : ["dag_display_name"];
 
   const handleSearchChange = (value: string) => {
-    setSavedSearchPattern(value);
+    setTableURLState({
+      pagination: { ...pagination, pageIndex: 0 },
+      sorting,
+    });
     if (value) {
       searchParams.set(NAME_PATTERN, value);
     } else {
       searchParams.delete(NAME_PATTERN);
     }
+    searchParams.delete(OFFSET);
     setSearchParams(searchParams);
+  };
+
+  const handleFolderChange = ({ bundleName, folder }: FolderSelection) => {
     setTableURLState({
       pagination: { ...pagination, pageIndex: 0 },
       sorting,
     });
-    setDagDisplayNamePattern(value);
+    if (folder === undefined || folder === "") {
+      searchParams.delete(DAG_FOLDER);
+    } else {
+      searchParams.set(DAG_FOLDER, folder);
+    }
+    if (bundleName === undefined || bundleName === "") {
+      searchParams.delete(DAG_BUNDLE);
+    } else {
+      searchParams.set(DAG_BUNDLE, bundleName);
+    }
+    searchParams.delete(OFFSET);
+    setSearchParams(searchParams);
   };
 
-  let paused = defaultShowPaused;
   let isFavorite = undefined;
-
-  if (showPaused === "all") {
-    paused = undefined;
-  } else if (showPaused === "true") {
-    paused = true;
-  } else if (showPaused === "false") {
-    paused = false;
-  }
+  let hasImportErrors = undefined;
+  let pendingHitl = undefined;
 
   if (showFavorites === "true") {
     isFavorite = true;
@@ -245,71 +244,191 @@ export const DagsList = () => {
     isFavorite = false;
   }
 
+  if (importErrors === "true") {
+    hasImportErrors = true;
+  } else if (importErrors === "false") {
+    hasImportErrors = false;
+  }
+
+  if (pendingReviews === "true") {
+    pendingHitl = true;
+  } else if (pendingReviews === "false") {
+    pendingHitl = false;
+  }
+
   const { data, error, isLoading } = useDags({
+    advancedSearch: advancedSearch.enabled,
+    bundleName: selectedBundle,
     dagDisplayNamePattern: Boolean(dagDisplayNamePattern) ? dagDisplayNamePattern : undefined,
     dagRunsLimit,
+    dagRunState,
+    dagRunStateWithinHours: Boolean(dagRunState) ? withinHours : undefined,
+    excludeStale: hasImportErrors !== true,
+    hasImportErrors,
     isFavorite,
     lastDagRunState,
     limit: pagination.pageSize,
     offset: pagination.pageIndex * pagination.pageSize,
-    orderBy: [orderBy],
+    orderBy,
     owners,
     paused,
+    pendingHitl,
+    relativeFilelocPrefix: selectedFolder,
+    schedulingState,
     tags: selectedTags,
     tagsMatchMode: selectedMatchMode,
+    teams: teams.length > 0 ? teams : undefined,
+    timetableType: timetableType.length > 0 ? timetableType : undefined,
   });
 
-  const handleSortChange = useCallback(
-    ({ value }: SelectValueChangeDetails<Array<string>>) => {
-      setTableURLState({
-        pagination,
-        sorting: value.map((val) => ({
-          desc: val.startsWith("-"),
-          id: val.replace("-", ""),
-        })),
-      });
-    },
-    [pagination, setTableURLState],
-  );
+  const { data: runStateCountsData, isLoading: runStateCountsLoading } = useDagRunStateCounts({
+    dagIds: data?.dags.map((dag) => dag.dag_id) ?? [],
+    dags: data?.dags,
+  });
+  const runStateCounts: RunStateCounts = {
+    countsByDag: Object.fromEntries(
+      (runStateCountsData?.dags ?? []).map((entry) => [entry.dag_id, entry.state_counts]),
+    ),
+    isLoading: runStateCountsLoading,
+    stateCountLimit: runStateCountsData?.state_count_limit,
+  };
+
+  const recentTasks = useRecentTaskStateCounts(data?.dags);
+  // Resolved once for the whole list and handed to the cards and cells through context;
+  // see `DagsListCountsProvider` for why these cannot be threaded through the renderers.
+  const pluginActions = usePluginActions("dag");
+
+  const columns = createColumns(translate, {
+    multiTeam: multiTeamEnabled,
+    showRecentTasks: recentTasks.show,
+  });
+
+  const { allRowsSelected, clearSelections, deselectKeys, handleRowSelect, handleSelectAll, selectedRows } =
+    useRowSelection({
+      data: data?.dags,
+      getKey: getRowKey,
+    });
+  const selectedDags = (data?.dags ?? []).filter((dag) => selectedRows.has(getRowKey(dag)));
+
+  const handleSortChange = ({ value }: SelectValueChangeDetails<Array<string>>) => {
+    setTableURLState({
+      pagination,
+      sorting: value.map((val) => ({
+        desc: val.startsWith("-"),
+        id: val.replace("-", ""),
+      })),
+    });
+  };
+
+  const handleDisplayToggleChange = (nextDisplay: "card" | "table") => {
+    setDisplay(nextDisplay);
+    if (nextDisplay !== "table") {
+      // The card view has no selection affordance, so drop any stale selection made in table view.
+      clearSelections();
+    }
+  };
+
+  const totalEntries = data?.total_entries ?? 0;
 
   return (
     <DagsLayout>
-      <VStack alignItems="none">
-        <SearchBar
-          buttonProps={{ disabled: true }}
-          defaultValue={dagDisplayNamePattern}
-          onChange={handleSearchChange}
-          placeHolder={translate("dags:search.dags")}
-        />
-        <DagsFilters />
-        <HStack justifyContent="space-between">
-          <HStack>
-            <Heading py={3} size="md">
-              {`${data?.total_entries ?? 0} ${(data?.total_entries ?? 0) === 1 ? translate("dag_one") : translate("dag_other")}`}
-            </Heading>
-            <DAGImportErrors iconOnly />
-          </HStack>
-          {display === "card" ? (
-            <SortSelect handleSortChange={handleSortChange} orderBy={orderBy} />
-          ) : undefined}
-        </HStack>
-      </VStack>
-      <ToggleTableDisplay display={display} setDisplay={setDisplay} />
-      <Box overflow="auto">
-        <DataTable
-          cardDef={cardDef}
-          columns={columns}
-          data={data?.dags ?? []}
-          displayMode={display}
-          errorMessage={<ErrorAlert error={error} />}
-          initialState={tableURLState}
-          isLoading={isLoading}
-          modelName={translate("dag_one")}
-          onStateChange={setTableURLState}
-          skeletonCount={display === "card" ? 5 : undefined}
-          total={data?.total_entries ?? 0}
-        />
-      </Box>
+      <Flex align="flex-start" gap={4} pb={8}>
+        {/* Only show the folder sidebar when there is something to navigate; deployments with all
+            Dags at the bundle root would otherwise get an empty panel. */}
+        {showFolderTree ? (
+          <Box
+            bg="bg.muted"
+            borderRadius="md"
+            flexShrink={0}
+            overflowY="auto"
+            p={3}
+            position="sticky"
+            top={0}
+            width="280px"
+          >
+            <DagFolderTree
+              folders={folders}
+              isLoading={foldersLoading}
+              onSelectFolder={handleFolderChange}
+              selectedBundle={selectedBundle}
+              selectedFolder={selectedFolder}
+            />
+          </Box>
+        ) : undefined}
+        <Box flex={1} minWidth={0}>
+          <PluginActionsProvider value={pluginActions}>
+            <DagsListCountsProvider recentTasks={recentTasks} runStateCounts={runStateCounts}>
+              <SelectionProvider
+                allRowsSelected={allRowsSelected}
+                onRowSelect={handleRowSelect}
+                onSelectAll={handleSelectAll}
+                selectedRows={selectedRows}
+              >
+                <DataTable
+                  cardDef={CARD_DEF}
+                  columns={columns}
+                  data={data?.dags ?? []}
+                  displayMode={display}
+                  enableMultiSort
+                  errorMessage={<ErrorAlert error={error} />}
+                  filterActions={
+                    <VStack alignItems="flex-start" gap={2} w="100%">
+                      <SearchBar
+                        advancedSearch={advancedSearch}
+                        defaultValue={dagDisplayNamePattern}
+                        onChange={handleSearchChange}
+                        placeholder={translate("dags:search.dags")}
+                      />
+                      <HStack alignItems="flex-start" gap={1} w="100%">
+                        {hasFolderTree ? (
+                          <Tooltip
+                            content={translate(showFolders ? "dags:folders.hide" : "dags:folders.show")}
+                            openDelay={200}
+                            portalled
+                          >
+                            <IconButton
+                              aria-label={translate(showFolders ? "dags:folders.hide" : "dags:folders.show")}
+                              aria-pressed={showFolders}
+                              onClick={() => setShowFolders(!showFolders)}
+                              {...(showFolders
+                                ? OPEN_FOLDER_TOGGLE_PROPS
+                                : { borderRadius: "full", variant: "outline" })}
+                            >
+                              {showFolders ? <LuFolderOutput /> : <LuFolderInput />}
+                            </IconButton>
+                          </Tooltip>
+                        ) : undefined}
+                        <DagsFilters />
+                      </HStack>
+                    </VStack>
+                  }
+                  headingExtra={<DagImportErrors bundleName={selectedBundle} iconOnly />}
+                  initialState={tableURLState}
+                  isLoading={isLoading}
+                  modelName="common:dag"
+                  onDisplayToggleChange={handleDisplayToggleChange}
+                  onStateChange={setTableURLState}
+                  presentationActions={
+                    display === "card" ? (
+                      <SortSelect handleSortChange={handleSortChange} orderBy={orderBy[0]} />
+                    ) : undefined
+                  }
+                  showDisplayToggle
+                  skeletonCount={display === "card" ? 5 : undefined}
+                  total={totalEntries}
+                />
+                <BulkActionBar
+                  clearSelections={clearSelections}
+                  deselectKeys={deselectKeys}
+                  open={display === "table" && selectedRows.size > 0}
+                  selectedCount={selectedRows.size}
+                  selectedDags={selectedDags}
+                />
+              </SelectionProvider>
+            </DagsListCountsProvider>
+          </PluginActionsProvider>
+        </Box>
+      </Flex>
     </DagsLayout>
   );
 };

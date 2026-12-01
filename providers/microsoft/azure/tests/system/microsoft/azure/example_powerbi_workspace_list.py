@@ -33,7 +33,7 @@ from airflow.providers.microsoft.azure.operators.powerbi import PowerBIWorkspace
 DAG_ID = "example_powerbi_workspace_list"
 CONN_ID = "powerbi_default"
 
-# Before running this system test, you should set following environment variables:
+# Before running this system test, you should set the following environment variables:
 CLIENT_ID = os.environ.get("CLIENT_ID", None)
 CLIENT_SECRET = os.environ.get("CLIENT_SECRET", None)
 TENANT_ID = os.environ.get("TENANT_ID", None)
@@ -48,6 +48,8 @@ def create_connection(conn_id_name: str):
         password=CLIENT_SECRET,
         extra={"tenant_id": TENANT_ID},
     )
+    if settings.Session is None:
+        raise RuntimeError("Session not configured. Call configure_orm() first.")
     session = settings.Session()
     session.add(conn)
     session.commit()
@@ -84,5 +86,5 @@ with DAG(
 
 from tests_common.test_utils.system_tests import get_test_run  # noqa: E402
 
-# Needed to run the example DAG with pytest (see: tests/system/README.md#run_via_pytest)
+# Needed to run the example DAG with pytest (see: contributing-docs/testing/system_tests.rst)
 test_run = get_test_run(dag)

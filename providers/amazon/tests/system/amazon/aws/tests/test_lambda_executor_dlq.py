@@ -18,12 +18,16 @@ from __future__ import annotations
 
 import os
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from urllib.parse import urlparse
 
 import boto3
 
-from airflow.utils.trigger_rule import TriggerRule
+try:
+    from airflow.sdk import TriggerRule
+except ImportError:
+    # Compatibility for Airflow < 3.1
+    from airflow.utils.trigger_rule import TriggerRule  # type: ignore[no-redef,attr-defined]
 
 from tests_common.test_utils.version_compat import AIRFLOW_V_3_0_PLUS
 
@@ -65,7 +69,7 @@ def verify_dlq_activity(dlq_queue_name: str):
     cloudwatch = boto3.client("cloudwatch")
     # Try for up to 10 attempts (5 minutes total)
     for attempt in range(10):
-        end_time = datetime.now(timezone.utc)
+        end_time = datetime.now(UTC)
         start_time = end_time - timedelta(minutes=5)
         received_response = cloudwatch.get_metric_statistics(
             Namespace="AWS/SQS",

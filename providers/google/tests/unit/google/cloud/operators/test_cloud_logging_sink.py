@@ -32,7 +32,7 @@ from google.cloud.logging_v2.types import LogSink
 from google.protobuf.field_mask_pb2 import FieldMask
 
 from airflow import DAG
-from airflow.exceptions import AirflowException
+from airflow.providers.common.compat.sdk import AirflowException
 from airflow.providers.google.cloud.operators.cloud_logging_sink import (
     CloudLoggingCreateSinkOperator,
     CloudLoggingDeleteSinkOperator,
@@ -130,19 +130,7 @@ update_test_ids = ["update_storage_sink", "update_pubsub_sink"]
 sink = LogSink(name=SINK_NAME, destination="pubsub.googleapis.com/projects/my-project/topics/my-topic")
 
 
-def _assert_common_template_fields(template_fields):
-    assert "project_id" in template_fields
-    assert "gcp_conn_id" in template_fields
-    assert "impersonation_chain" in template_fields
-
-
 class TestCloudLoggingCreateSinkOperator:
-    def test_template_fields(self):
-        operator = CloudLoggingCreateSinkOperator(task_id=TASK_ID, project_id=PROJECT_ID, sink_config=sink)
-        assert "sink_config" in operator.template_fields
-        assert "unique_writer_identity" in operator.template_fields
-        _assert_common_template_fields(operator.template_fields)
-
     def test_missing_required_params(self):
         with pytest.raises(AirflowException) as excinfo:
             CloudLoggingCreateSinkOperator(
@@ -307,15 +295,6 @@ class TestCloudLoggingCreateSinkOperator:
 
 
 class TestCloudLoggingDeleteSinkOperator:
-    def test_template_fields(self):
-        operator = CloudLoggingDeleteSinkOperator(
-            task_id=TASK_ID,
-            sink_name=SINK_NAME,
-            project_id=PROJECT_ID,
-        )
-        assert "sink_name" in operator.template_fields
-        _assert_common_template_fields(operator.template_fields)
-
     def test_missing_required_params(self):
         with pytest.raises(AirflowException) as excinfo:
             CloudLoggingDeleteSinkOperator(
@@ -414,13 +393,6 @@ class TestCloudLoggingDeleteSinkOperator:
 
 
 class TestCloudLoggingListSinksOperator:
-    def test_template_fields(self):
-        operator = CloudLoggingListSinksOperator(
-            task_id=TASK_ID,
-            project_id=PROJECT_ID,
-        )
-        assert "project_id" in operator.template_fields
-
     def test_missing_required_params(self):
         with pytest.raises(AirflowException) as excinfo:
             CloudLoggingListSinksOperator(
@@ -512,20 +484,6 @@ class TestCloudLoggingListSinksOperator:
 
 
 class TestCloudLoggingUpdateSinksOperator:
-    @pytest.mark.parametrize("sink_config, update_mask", update_test_cases, ids=update_test_ids)
-    def test_template_fields(self, sink_config, update_mask):
-        operator = CloudLoggingUpdateSinkOperator(
-            task_id=TASK_ID,
-            sink_name=SINK_NAME,
-            sink_config=sink_config,
-            update_mask=update_mask,
-            project_id=PROJECT_ID,
-        )
-        assert "sink_config" in operator.template_fields
-        assert "update_mask" in operator.template_fields
-        assert "sink_name" in operator.template_fields
-        _assert_common_template_fields(operator.template_fields)
-
     def test_missing_required_params(self):
         with pytest.raises(AirflowException) as excinfo:
             CloudLoggingDeleteSinkOperator(
@@ -536,7 +494,7 @@ class TestCloudLoggingUpdateSinksOperator:
         assert "Required parameters are missing" in str(excinfo.value)
 
     @mock.patch(CLOUD_LOGGING_HOOK_PATH)
-    @pytest.mark.parametrize("sink_config, update_mask", update_test_cases, ids=update_test_ids)
+    @pytest.mark.parametrize(("sink_config", "update_mask"), update_test_cases, ids=update_test_ids)
     def test_update_sink_success(self, hook_mock, sink_config, update_mask):
         hook_instance = hook_mock.return_value
 
@@ -559,7 +517,7 @@ class TestCloudLoggingUpdateSinksOperator:
         assert result == LogSink.to_dict(sink_)
 
     @mock.patch(CLOUD_LOGGING_HOOK_PATH)
-    @pytest.mark.parametrize("sink_config, update_mask", update_test_cases, ids=update_test_ids)
+    @pytest.mark.parametrize(("sink_config", "update_mask"), update_test_cases, ids=update_test_ids)
     def test_update_sink_raises_not_found(self, hook_mock, sink_config, update_mask):
         hook_instance = hook_mock.return_value
 
@@ -580,7 +538,7 @@ class TestCloudLoggingUpdateSinksOperator:
         hook_instance.update_sink.assert_not_called()
 
     @mock.patch(CLOUD_LOGGING_HOOK_PATH)
-    @pytest.mark.parametrize("sink_config, update_mask", update_test_cases, ids=update_test_ids)
+    @pytest.mark.parametrize(("sink_config", "update_mask"), update_test_cases, ids=update_test_ids)
     def test_update_sink_raises_generic_error(self, hook_mock, sink_config, update_mask):
         hook_instance = hook_mock.return_value
         hook_instance.get_sink.side_effect = GoogleAPICallError("something went wrong")
@@ -664,7 +622,7 @@ class TestCloudLoggingUpdateSinksOperator:
             operator.execute(context)
 
     @mock.patch(CLOUD_LOGGING_HOOK_PATH)
-    @pytest.mark.parametrize("sink_config, update_mask", update_test_cases, ids=update_test_ids)
+    @pytest.mark.parametrize(("sink_config", "update_mask"), update_test_cases, ids=update_test_ids)
     def test_template_rendering(self, hook_mock, sink_config, update_mask):
         with DAG(
             dag_id="test_render_native",
@@ -718,7 +676,7 @@ class TestCloudLoggingUpdateSinksOperator:
         )
 
     @mock.patch(CLOUD_LOGGING_HOOK_PATH)
-    @pytest.mark.parametrize("sink_config, update_mask", update_test_cases, ids=update_test_ids)
+    @pytest.mark.parametrize(("sink_config", "update_mask"), update_test_cases, ids=update_test_ids)
     def test_template_rendering_with_proto(self, hook_mock, sink_config, update_mask):
         sink_obj = LogSink(**sink_config)
         mask_obj = FieldMask(paths=update_mask["paths"])

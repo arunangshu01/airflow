@@ -23,14 +23,20 @@ import warnings
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
-from airflow.exceptions import AirflowException, AirflowProviderDeprecationWarning
+from google.api_core.exceptions import NotFound
+
+from airflow.exceptions import AirflowProviderDeprecationWarning
+from airflow.providers.common.compat.sdk import AirflowException
 from airflow.providers.google.cloud.hooks.gcs import GCSHook
 from airflow.providers.google.version_compat import BaseOperator
 
 WILDCARD = "*"
 
 if TYPE_CHECKING:
-    from airflow.utils.context import Context
+    from datetime import datetime
+    from typing import Any
+
+    from airflow.providers.common.compat.sdk import Context
 
 
 class GCSToGCSOperator(BaseOperator):
@@ -95,6 +101,14 @@ class GCSToGCSOperator(BaseOperator):
         copied.
     :param match_glob: (Optional) filters objects based on the glob pattern given by the string (
         e.g, ``'**/*/.json'``)
+    :param retain_until_time: (Optional) A datetime specifying until when the destination
+        objects should be retained. Requires the destination bucket to have object retention
+        enabled. The retention is applied after each object is copied/moved.
+        The value is passed to the GCS client as-is; timezone handling follows the
+        GCS client behavior.
+    :param retention_mode: (Optional) The retention mode for destination objects.
+        Must be ``"Locked"`` or ``"Unlocked"``. Defaults to ``"Unlocked"`` when
+        ``retain_until_time`` is set. Cannot be provided without ``retain_until_time``.
 
     :Example:
 
@@ -175,6 +189,8 @@ class GCSToGCSOperator(BaseOperator):
         "destination_object",
         "delimiter",
         "impersonation_chain",
+        "match_glob",
+        "gcp_conn_id",
     )
     ui_color = "#f0eee4"
 
@@ -197,33 +213,17 @@ class GCSToGCSOperator(BaseOperator):
         source_object_required=False,
         exact_match=False,
         match_glob: str | None = None,
+        retain_until_time: datetime | None = None,
+        retention_mode: str | None = None,
         **kwargs,
     ):
         super().__init__(**kwargs)
 
         self.source_bucket = source_bucket
-        if source_object and WILDCARD in source_object:
-            warnings.warn(
-                "Usage of wildcard (*) in 'source_object' is deprecated, utilize 'match_glob' instead",
-                AirflowProviderDeprecationWarning,
-                stacklevel=2,
-            )
         self.source_object = source_object
-        if source_objects and any(WILDCARD in obj for obj in source_objects):
-            warnings.warn(
-                "Usage of wildcard (*) in 'source_objects' is deprecated, utilize 'match_glob' instead",
-                AirflowProviderDeprecationWarning,
-                stacklevel=2,
-            )
         self.source_objects = source_objects
         self.destination_bucket = destination_bucket
         self.destination_object = destination_object
-        if delimiter:
-            warnings.warn(
-                "Usage of 'delimiter' is deprecated, please use 'match_glob' instead",
-                AirflowProviderDeprecationWarning,
-                stacklevel=2,
-            )
         self.delimiter = delimiter
         self.move_object = move_object
         self.replace = replace
@@ -235,8 +235,32 @@ class GCSToGCSOperator(BaseOperator):
         self.source_object_required = source_object_required
         self.exact_match = exact_match
         self.match_glob = match_glob
+        self.retain_until_time = retain_until_time
+        self.retention_mode = retention_mode
 
-    def execute(self, context: Context):
+    def _warn_on_deprecated_template_fields(self) -> None:
+        if self.source_object and WILDCARD in self.source_object:
+            warnings.warn(
+                "Usage of wildcard (*) in 'source_object' is deprecated, utilize 'match_glob' instead. Planned removal date: October 5, 2026.",
+                AirflowProviderDeprecationWarning,
+                stacklevel=2,
+            )
+        if self.source_objects and any(WILDCARD in obj for obj in self.source_objects):
+            warnings.warn(
+                "Usage of wildcard (*) in 'source_objects' is deprecated, utilize 'match_glob' instead. Planned removal date: October 5, 2026.",
+                AirflowProviderDeprecationWarning,
+                stacklevel=2,
+            )
+        if self.delimiter:
+            warnings.warn(
+                "Usage of 'delimiter' is deprecated, please use 'match_glob' instead. Planned removal date: October 5, 2026.",
+                AirflowProviderDeprecationWarning,
+                stacklevel=2,
+            )
+
+    def execute(self, context: Context) -> list[str]:
+        self._warn_on_deprecated_template_fields()
+
         hook = GCSHook(
             gcp_conn_id=self.gcp_conn_id,
             impersonation_chain=self.impersonation_chain,
@@ -273,13 +297,22 @@ class GCSToGCSOperator(BaseOperator):
             raise AirflowException("You can't have two empty strings inside source_object")
 
         # Iterate over the source_objects and do the copy
+        destination_uris_result: list[str] = []
         for prefix in self.source_objects:
             # Check if prefix contains wildcard
             if WILDCARD in prefix:
-                self._copy_source_with_wildcard(hook=hook, prefix=prefix)
+                destination_uris_result.extend(self._copy_source_with_wildcard(hook=hook, prefix=prefix))
             # Now search with prefix using provided delimiter if any
             else:
-                self._copy_source_without_wildcard(hook=hook, prefix=prefix)
+                destination_uris_result.extend(self._copy_source_without_wildcard(hook=hook, prefix=prefix))
+
+        # Deduplicate while preserving order. Same destination URI can appear when multiple
+        # source paths map to one file, e.g. source_objects=["src/foo.png", "src/data/"] with
+        # data/ containing foo.png yields backup/list/foo.png twice.
+        destination_uris_result = list(dict.fromkeys(destination_uris_result))
+
+        # Exclude directory-like URIs (ending with /) from return; copy behavior is unchanged.
+        return [u for u in destination_uris_result if not u.endswith("/")]
 
     def _ignore_existing_files(self, hook, prefix, **kwargs):
         # list all files in the Destination GCS bucket
@@ -311,9 +344,11 @@ class GCSToGCSOperator(BaseOperator):
             self.log.info("There are no new files to sync. Have a nice day!")
         return objects
 
-    def _copy_source_without_wildcard(self, hook, prefix):
+    def _copy_source_without_wildcard(self, hook, prefix) -> list[str]:
         """
         List all files in source_objects, copy files to destination_object, and rename each source file.
+
+        :return: List of destination URIs (gs://bucket/object) for files that were copied.
 
         For source_objects with no wildcard, this operator would first list
         all files in source_objects, using provided delimiter if any. Then copy
@@ -398,32 +433,46 @@ class GCSToGCSOperator(BaseOperator):
                 hook, prefix, objects=objects, delimiter=self.delimiter, match_glob=self.match_glob
             )
 
+        result_uris: list[str] = []
         # If objects is empty, and we have prefix, let's check if prefix is a blob
         # and copy directly
         if len(objects) == 0 and prefix:
             if hook.exists(self.source_bucket, prefix):
-                self._copy_single_object(
-                    hook=hook, source_object=prefix, destination_object=self.destination_object
-                )
+                # `objects` may have been emptied by _ignore_existing_files; respect replace=False here too.
+                destination_object = self.destination_object or prefix
+                if not self.replace and hook.exists(self.destination_bucket, destination_object):
+                    self.log.info(
+                        "Skipped object %s; already exists in destination bucket %s.",
+                        destination_object,
+                        self.destination_bucket,
+                    )
+                else:
+                    uri = self._copy_single_object(
+                        hook=hook, source_object=prefix, destination_object=self.destination_object
+                    )
+                    if uri:
+                        result_uris.append(uri)
             elif self.source_object_required:
                 msg = f"{prefix} does not exist in bucket {self.source_bucket}"
                 self.log.warning(msg)
                 raise AirflowException(msg)
         if len(objects) == 1 and objects[0][-1] != "/":
-            self._copy_file(hook=hook, source_object=objects[0])
+            result_uris.extend(self._copy_file(hook=hook, source_object=objects[0]))
         elif len(objects):
-            self._copy_multiple_objects(hook=hook, source_objects=objects, prefix=prefix)
+            result_uris.extend(self._copy_multiple_objects(hook=hook, source_objects=objects, prefix=prefix))
+        return result_uris
 
-    def _copy_file(self, hook, source_object):
+    def _copy_file(self, hook, source_object) -> list[str]:
         destination_object = self.destination_object or source_object
         if self.destination_object and self.destination_object[-1] == "/":
             file_name = source_object.split("/")[-1]
             destination_object += file_name
-        self._copy_single_object(
+        uri = self._copy_single_object(
             hook=hook, source_object=source_object, destination_object=destination_object
         )
+        return [uri] if uri else []
 
-    def _copy_multiple_objects(self, hook, source_objects, prefix):
+    def _copy_multiple_objects(self, hook, source_objects, prefix) -> list[str]:
         # Check whether the prefix is a root directory for all the rest of objects.
         _pref = prefix.rstrip("/")
         is_directory = prefix.endswith("/") or all(
@@ -435,6 +484,7 @@ class GCSToGCSOperator(BaseOperator):
         else:
             base_path = prefix[0 : prefix.rfind("/") + 1] if "/" in prefix else ""
 
+        result_uris: list[str] = []
         for source_obj in source_objects:
             if not self._check_exact_match(source_obj, prefix):
                 continue
@@ -444,9 +494,12 @@ class GCSToGCSOperator(BaseOperator):
                 file_name_postfix = source_obj.replace(base_path, "", 1)
                 destination_object = self.destination_object.rstrip("/") + "/" + file_name_postfix
 
-            self._copy_single_object(
+            uri = self._copy_single_object(
                 hook=hook, source_object=source_obj, destination_object=destination_object
             )
+            if uri:
+                result_uris.append(uri)
+        return result_uris
 
     def _check_exact_match(self, source_object: str, prefix: str) -> bool:
         """Check whether source_object's name matches the prefix according to the exact_match flag."""
@@ -454,7 +507,7 @@ class GCSToGCSOperator(BaseOperator):
             return False
         return True
 
-    def _copy_source_with_wildcard(self, hook, prefix):
+    def _copy_source_with_wildcard(self, hook, prefix) -> list[str]:
         total_wildcards = prefix.count(WILDCARD)
         if total_wildcards > 1:
             error_msg = (
@@ -479,17 +532,22 @@ class GCSToGCSOperator(BaseOperator):
             #       remove previous line and uncomment the following:
             # objects = self._ignore_existing_files(hook, prefix_, match_glob=match_glob, objects=objects)
 
+        result_uris: list[str] = []
         for source_object in objects:
             if self.destination_object is None:
                 destination_object = source_object
             else:
                 destination_object = source_object.replace(prefix_, self.destination_object, 1)
 
-            self._copy_single_object(
+            uri = self._copy_single_object(
                 hook=hook, source_object=source_object, destination_object=destination_object
             )
+            if uri:
+                result_uris.append(uri)
+        return result_uris
 
-    def _copy_single_object(self, hook, source_object, destination_object):
+    def _copy_single_object(self, hook, source_object, destination_object) -> str | None:
+        dest_bucket = self.destination_bucket
         if self.is_older_than:
             # Here we check if the given object is older than the given time
             # If given, last_modified_time and maximum_modified_time is ignored
@@ -497,7 +555,7 @@ class GCSToGCSOperator(BaseOperator):
                 self.log.info("Object is older than %s seconds ago", self.is_older_than)
             else:
                 self.log.debug("Object is not older than %s seconds ago", self.is_older_than)
-                return
+                return None
         elif self.last_modified_time and self.maximum_modified_time:
             # check to see if object was modified between last_modified_time and
             # maximum_modified_time
@@ -515,7 +573,7 @@ class GCSToGCSOperator(BaseOperator):
                     self.last_modified_time,
                     self.maximum_modified_time,
                 )
-                return
+                return None
 
         elif self.last_modified_time is not None:
             # Check to see if object was modified after last_modified_time
@@ -523,26 +581,46 @@ class GCSToGCSOperator(BaseOperator):
                 self.log.info("Object has been modified after %s ", self.last_modified_time)
             else:
                 self.log.debug("Object was not modified after %s ", self.last_modified_time)
-                return
+                return None
         elif self.maximum_modified_time is not None:
             # Check to see if object was modified before maximum_modified_time
             if hook.is_updated_before(self.source_bucket, source_object, self.maximum_modified_time):
                 self.log.info("Object has been modified before %s ", self.maximum_modified_time)
             else:
                 self.log.debug("Object was not modified before %s ", self.maximum_modified_time)
-                return
+                return None
 
         self.log.info(
             "Executing copy of gs://%s/%s to gs://%s/%s",
             self.source_bucket,
             source_object,
-            self.destination_bucket,
+            dest_bucket,
             destination_object,
         )
-        hook.rewrite(self.source_bucket, source_object, self.destination_bucket, destination_object)
+        rewrite_kwargs: dict[str, Any] = {}
+        if self.retain_until_time is not None:
+            rewrite_kwargs["retain_until_time"] = self.retain_until_time
+            if self.retention_mode is not None:
+                rewrite_kwargs["retention_mode"] = self.retention_mode
+        hook.rewrite(
+            self.source_bucket,
+            source_object,
+            dest_bucket,
+            destination_object,
+            **rewrite_kwargs,
+        )
 
-        if self.move_object:
-            hook.delete(self.source_bucket, source_object)
+        try:
+            if self.move_object:
+                hook.delete(self.source_bucket, source_object)
+
+        # Handle case where the file has already been deleted and a NotFound exception is raised
+        except NotFound:
+            self.log.warning(
+                "Object %s does not exist in the source bucket %s", source_object, self.source_bucket
+            )
+
+        return f"gs://{dest_bucket}/{destination_object}"
 
     def get_openlineage_facets_on_complete(self, task_instance):
         """

@@ -20,11 +20,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
+from airflow.providers.common.compat.sdk import BaseOperator
 from airflow.providers.microsoft.azure.hooks.wasb import WasbHook
-from airflow.providers.microsoft.azure.version_compat import BaseOperator
 
 if TYPE_CHECKING:
-    from airflow.utils.context import Context
+    from airflow.sdk import Context
 
 
 class LocalFilesystemToWasbOperator(BaseOperator):
@@ -41,7 +41,7 @@ class LocalFilesystemToWasbOperator(BaseOperator):
         `WasbHook.load_file()` takes.
     """
 
-    template_fields: Sequence[str] = ("file_path", "container_name", "blob_name")
+    template_fields: Sequence[str] = ("file_path", "container_name", "blob_name", "wasb_conn_id")
 
     def __init__(
         self,

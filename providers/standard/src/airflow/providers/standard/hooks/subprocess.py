@@ -24,7 +24,7 @@ from collections.abc import Iterator
 from subprocess import PIPE, STDOUT, Popen
 from tempfile import TemporaryDirectory, gettempdir
 
-from airflow.providers.standard.version_compat import BaseHook
+from airflow.providers.common.compat.sdk import BaseHook
 
 SubprocessResult = namedtuple("SubprocessResult", ["exit_code", "output"])
 
@@ -77,14 +77,6 @@ class SubprocessHook(BaseHook):
         """
         self.log.info("Tmp dir root location: %s", gettempdir())
         with working_directory(cwd=cwd) as cwd:
-
-            def pre_exec():
-                # Restore default signal disposition and invoke setsid
-                for sig in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
-                    if hasattr(signal, sig):
-                        signal.signal(getattr(signal, sig), signal.SIG_DFL)
-                os.setsid()
-
             self.log.info("Running command: %s", command)
 
             self.sub_process = Popen(
@@ -93,24 +85,41 @@ class SubprocessHook(BaseHook):
                 stderr=STDOUT,
                 cwd=cwd,
                 env=env if env or env == {} else os.environ,
-                preexec_fn=pre_exec,
+                start_new_session=True,
+                restore_signals=True,
             )
 
             self.log.info("Output:")
             line = ""
             if self.sub_process is None:
                 raise RuntimeError("The subprocess should be created here and is None!")
-            if self.sub_process.stdout is not None:
-                for raw_line in iter(self.sub_process.stdout.readline, b""):
-                    line = raw_line.decode(output_encoding, errors="backslashreplace").rstrip()
-                    self.log.info("%s", line)
+            # Neither `with Popen(...)` nor a `finally` close, because both act on the
+            # execution_timeout path, where AirflowTaskTimeout (a BaseException) unwinds through here
+            # and on_kill() sends SIGTERM to the child only afterwards: __exit__ would block in
+            # wait() so that SIGTERM never arrives, and closing stdout would SIGPIPE a child that
+            # writes during its own TERM cleanup, since restore_signals=True leaves SIGPIPE at its
+            # default action. Closing on success and on Exception leaves that path as it was.
+            try:
+                if self.sub_process.stdout is not None:
+                    for raw_line in iter(self.sub_process.stdout.readline, b""):
+                        line = raw_line.decode(output_encoding, errors="backslashreplace").rstrip()
+                        self.log.info("%s", line)
 
-            self.sub_process.wait()
+                self.sub_process.wait()
+            except Exception:
+                self._close_stdout()
+                raise
+            else:
+                self._close_stdout()
 
             self.log.info("Command exited with return code %s", self.sub_process.returncode)
             return_code: int = self.sub_process.returncode
 
         return SubprocessResult(exit_code=return_code, output=line)
+
+    def _close_stdout(self) -> None:
+        if self.sub_process is not None and self.sub_process.stdout is not None:
+            self.sub_process.stdout.close()
 
     def send_sigterm(self):
         """Send SIGTERM signal to ``self.sub_process`` if one exists."""

@@ -16,90 +16,61 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { Box, Heading, VStack, Flex } from "@chakra-ui/react";
-import { type ReactElement, useState } from "react";
+import { useState } from "react";
+
 import { useTranslation } from "react-i18next";
 
-import { Button, Dialog } from "src/components/ui";
+import { IconButton } from "src/system-components";
 
-import EditableMarkdownArea from "./EditableMarkdownArea";
-import ActionButton from "./ui/ActionButton";
+import MarkdownModal from "./MarkdownModal";
+import NoteIcon from "./NoteIcon";
 
 const EditableMarkdownButton = ({
   header,
-  icon,
   isPending,
   mdContent,
   onConfirm,
   onOpen,
   placeholder,
   setMdContent,
-  text,
-  withText = true,
 }: {
   readonly header: string;
-  readonly icon: ReactElement;
   readonly isPending: boolean;
   readonly mdContent?: string | null;
   readonly onConfirm: () => void;
   readonly onOpen: () => void;
   readonly placeholder: string;
   readonly setMdContent: (value: string) => void;
-  readonly text: string;
-  readonly withText?: boolean;
 }) => {
-  const { t: translate } = useTranslation("common");
+  const { t: translate } = useTranslation();
   const [isOpen, setIsOpen] = useState(false);
 
+  const hasContent = Boolean(mdContent?.trim());
+  const label = hasContent ? translate("note.label") : translate("note.add");
+
+  const handleOpen = () => {
+    if (!isOpen) {
+      onOpen();
+    }
+    setIsOpen(true);
+  };
+
   return (
-    <Box>
-      <ActionButton
-        actionName={placeholder}
-        icon={icon}
-        onClick={() => {
-          if (!isOpen) {
-            onOpen();
-          }
-          setIsOpen(true);
-        }}
-        text={text}
-        withText={withText}
+    <>
+      <IconButton label={label} onClick={handleOpen}>
+        <NoteIcon hasNote={hasContent} />
+      </IconButton>
+      <MarkdownModal
+        header={header}
+        isOpen={isOpen}
+        isPending={isPending}
+        mdContent={mdContent}
+        onClose={() => setIsOpen(false)}
+        onConfirm={onConfirm}
+        placeholder={placeholder}
+        setMdContent={setMdContent}
       />
-      <Dialog.Root
-        data-testid="markdown-modal"
-        lazyMount
-        onOpenChange={() => setIsOpen(false)}
-        open={isOpen}
-        size="md"
-        unmountOnExit={true}
-      >
-        <Dialog.Content backdrop>
-          <Dialog.Header bg="blue.muted">
-            <Heading size="xl">{header}</Heading>
-            <Dialog.CloseTrigger closeButtonProps={{ size: "xl" }} />
-          </Dialog.Header>
-          <Dialog.Body alignItems="flex-start" as={VStack} gap="0">
-            <EditableMarkdownArea
-              mdContent={mdContent}
-              placeholder={placeholder}
-              setMdContent={setMdContent}
-            />
-            <Flex justifyContent="end" mt={3} width="100%">
-              <Button
-                colorPalette="blue"
-                loading={isPending}
-                onClick={() => {
-                  onConfirm();
-                  setIsOpen(false);
-                }}
-              >
-                {icon} {translate("modal.confirm")}
-              </Button>
-            </Flex>
-          </Dialog.Body>
-        </Dialog.Content>
-      </Dialog.Root>
-    </Box>
+    </>
   );
 };
 

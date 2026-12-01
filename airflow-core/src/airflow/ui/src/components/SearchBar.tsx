@@ -16,95 +16,111 @@
  * specific language governing permissions and limitations
  * under the License.
  */
-import { Button, Input, Kbd, type ButtonProps } from "@chakra-ui/react";
-import { useState, useRef, type ChangeEvent } from "react";
-import { useHotkeys } from "react-hotkeys-hook";
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
+
+import { Box, Icon, Input, InputGroup, type InputGroupProps } from "@chakra-ui/react";
 import { useTranslation } from "react-i18next";
-import { FiSearch } from "react-icons/fi";
+import { FiSearch, FiX } from "react-icons/fi";
 import { useDebouncedCallback } from "use-debounce";
 
-import { getMetaKey } from "src/utils";
+import { IconButton } from "src/system-components";
 
-import { CloseButton, InputGroup, type InputGroupProps } from "./ui";
+import { AdvancedSearchToggle, type AdvancedSearchToggleProps } from "src/components/AdvancedSearchToggle";
+
+import { SHORTCUTS } from "src/context/keyboardShortcuts";
+import { useShortcut } from "src/hooks/useShortcut";
+import { getMetaKey } from "src/utils";
 
 const debounceDelay = 200;
 
+type AdvancedSearchProps = Omit<AdvancedSearchToggleProps, "size">;
+
 type Props = {
-  readonly buttonProps?: ButtonProps;
+  readonly advancedSearch?: AdvancedSearchProps;
   readonly defaultValue: string;
-  readonly groupProps?: InputGroupProps;
-  readonly hideAdvanced?: boolean;
   readonly hotkeyDisabled?: boolean;
   readonly onChange: (value: string) => void;
-  readonly placeHolder: string;
-};
+  readonly placeholder: string;
+} & Omit<InputGroupProps, "children" | "onChange">;
 
 export const SearchBar = ({
-  buttonProps,
+  advancedSearch,
   defaultValue,
-  groupProps,
-  hideAdvanced = false,
   hotkeyDisabled = false,
   onChange,
-  placeHolder,
+  placeholder,
+  ...props
 }: Props) => {
-  const handleSearchChange = useDebouncedCallback((val: string) => onChange(val), debounceDelay);
+  const lastSentValue = useRef(defaultValue);
+  const handleSearchChange = useDebouncedCallback((val: string) => {
+    lastSentValue.current = val;
+    onChange(val);
+  }, debounceDelay);
   const searchRef = useRef<HTMLInputElement>(null);
   const [value, setValue] = useState(defaultValue);
   const metaKey = getMetaKey();
   const { t: translate } = useTranslation(["dags"]);
+
+  useEffect(() => {
+    if (defaultValue !== lastSentValue.current) {
+      setValue(defaultValue);
+      lastSentValue.current = defaultValue;
+    }
+  }, [defaultValue]);
+
   const onSearchChange = (event: ChangeEvent<HTMLInputElement>) => {
     setValue(event.target.value);
     handleSearchChange(event.target.value);
   };
+  const clearSearch = () => {
+    handleSearchChange.cancel();
+    lastSentValue.current = "";
+    setValue("");
+    onChange("");
+  };
 
-  useHotkeys(
-    "mod+k",
-    () => {
+  useShortcut({
+    ...SHORTCUTS.search.focusSearch,
+    callback: () => {
       searchRef.current?.focus();
     },
-    { enabled: !hotkeyDisabled, preventDefault: true },
-  );
+    options: { enabled: !hotkeyDisabled, preventDefault: true },
+  });
 
   return (
     <InputGroup
-      {...groupProps}
-      colorPalette="blue"
+      colorPalette="brand"
+      maxW={{ base: "100%", md: "300px" }}
+      w="100%"
+      {...props}
       endElement={
-        <>
-          {Boolean(value) ? (
-            <CloseButton
-              aria-label={translate("search.clear")}
-              colorPalette="gray"
-              data-testid="clear-search"
-              onClick={() => {
-                setValue("");
-                onChange("");
-              }}
-              size="xs"
-            />
-          ) : undefined}
-          {Boolean(hideAdvanced) ? undefined : (
-            <Button fontWeight="normal" height="1.75rem" variant="ghost" width={140} {...buttonProps}>
-              {translate("search.advanced")}
-            </Button>
-          )}
-          {!hotkeyDisabled && (
-            <Kbd size="sm">
-              {metaKey}
-              {translate("search.hotkey")}
-            </Kbd>
-          )}
-        </>
+        Boolean(value) || advancedSearch ? (
+          <Box alignItems="center" bg="bg" display="flex" gap={1} mr={-2}>
+            {Boolean(value) ? (
+              <IconButton
+                data-testid="clear-search"
+                label={translate("search.clear")}
+                onClick={clearSearch}
+                size="xs"
+                variant="ghost"
+              >
+                <FiX />
+              </IconButton>
+            ) : undefined}
+            {advancedSearch ? <AdvancedSearchToggle size="xs" {...advancedSearch} /> : undefined}
+          </Box>
+        ) : undefined
       }
-      startElement={<FiSearch />}
+      startElement={<Icon as={FiSearch} color="fg.subtle" />}
     >
       <Input
         data-testid="search-dags"
         onChange={onSearchChange}
-        placeholder={placeHolder}
-        pr={150}
+        placeholder={
+          hotkeyDisabled ? placeholder : `${placeholder} (${metaKey}${translate("search.hotkey")})`
+        }
         ref={searchRef}
+        size="sm"
         value={value}
       />
     </InputGroup>

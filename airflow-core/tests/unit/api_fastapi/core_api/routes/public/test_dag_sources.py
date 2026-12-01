@@ -18,18 +18,21 @@
 from __future__ import annotations
 
 import json
+from unittest import mock
 
 import pendulum
 import pytest
-from httpx import Response
+from httpx2 import Response
 from sqlalchemy import select
 
+from airflow.api_fastapi.core_api.routes.public.dag_sources import REDACTED_SOURCE
+from airflow.models import DagModel
 from airflow.models.dagbag import DBDagBag
 from airflow.models.dagcode import DagCode
-from airflow.models.serialized_dag import SerializedDagModel
 from airflow.utils.state import DagRunState
 from airflow.utils.types import DagRunTriggeredByType, DagRunType
 
+from tests_common.test_utils.dag import sync_dag_to_db
 from tests_common.test_utils.db import clear_db_dags, clear_db_runs, parse_and_sync_to_db
 from unit.serialization.test_dag_serialization import AIRFLOW_REPO_ROOT_PATH
 
@@ -46,9 +49,22 @@ TEST_DAG_DISPLAY_NAME = "example_simplest_dag"
 
 
 @pytest.fixture
-def test_dag(session):
-    parse_and_sync_to_db(EXAMPLE_DAG_FILE, include_examples=False)
-    return DBDagBag().get_latest_version_of_dag(TEST_DAG_ID, session)
+def real_dag_bag():
+    return parse_and_sync_to_db(EXAMPLE_DAG_FILE)
+
+
+@pytest.fixture
+def test_dag(session, real_dag_bag):
+    return DBDagBag().get_latest_version_of_dag(TEST_DAG_ID, session=session)
+
+
+@pytest.fixture
+def force_reserialization(real_dag_bag, session):
+    def _force_reserialization(dag_id, bundle_name):
+        dag = real_dag_bag.get_dag(dag_id, session=session)
+        sync_dag_to_db(dag, bundle_name=bundle_name, session=session)
+
+    return _force_reserialization
 
 
 class TestGetDAGSource:
@@ -73,7 +89,6 @@ class TestGetDAGSource:
         dag_content = self._get_dag_file_code(test_dag.fileloc)
         response: Response = test_client.get(f"{API_PREFIX}/{TEST_DAG_ID}", headers={"Accept": "text/plain"})
 
-        assert isinstance(response, Response)
         assert response.status_code == 200
         assert dag_content == response.content.decode()
         with pytest.raises(json.JSONDecodeError):
@@ -101,18 +116,18 @@ class TestGetDAGSource:
             f"{API_PREFIX}/{TEST_DAG_ID}",
             headers=headers,
         )
-        assert isinstance(response, Response)
         assert response.status_code == 200
         assert response.json() == {
             "content": dag_content,
             "dag_id": TEST_DAG_ID,
             "version_number": 1,
             "dag_display_name": TEST_DAG_DISPLAY_NAME,
+            "language": "python",
         }
         assert response.headers["Content-Type"].startswith("application/json")
 
     @pytest.mark.parametrize("accept", ["application/json", "text/plain"])
-    def test_should_respond_200_version(self, test_client, accept, session, test_dag):
+    def test_should_respond_200_version(self, test_client, accept, session, test_dag, force_reserialization):
         dag_content = self._get_dag_file_code(test_dag.fileloc)
         test_dag.create_dagrun(
             run_id="test1",
@@ -123,13 +138,10 @@ class TestGetDAGSource:
         )
         # force reserialization
         test_dag.doc_md = "new doc"
-        SerializedDagModel.write_dag(test_dag, bundle_name="dags-folder")
-        dagcode = (
-            session.query(DagCode)
-            .filter(DagCode.fileloc == test_dag.fileloc)
-            .order_by(DagCode.id.desc())
-            .first()
-        )
+        force_reserialization(test_dag.dag_id, "dag-folder")
+        dagcode = session.scalars(
+            select(DagCode).where(DagCode.fileloc == test_dag.fileloc).order_by(DagCode.id.desc())
+        ).first()
         assert dagcode.dag_version.version_number == 2
         # populate the latest dagcode with a value
         dag_content2 = "new source code"
@@ -156,6 +168,7 @@ class TestGetDAGSource:
                 "dag_id": TEST_DAG_ID,
                 "version_number": 2,
                 "dag_display_name": TEST_DAG_DISPLAY_NAME,
+                "language": "python",
             }
 
     def test_should_respond_406_unsupport_mime_type(self, test_client, test_dag):
@@ -170,3 +183,73 @@ class TestGetDAGSource:
         url = f"{API_PREFIX}/{wrong_fileloc}"
         response = test_client.get(url, headers={"Accept": "application/json"})
         assert response.status_code == 404
+
+    def test_should_respond_404_for_version_number_zero(self, test_client, test_dag):
+        """version_number=0 is a real filter that matches nothing, not a fallback to the latest version."""
+        response = test_client.get(
+            f"{API_PREFIX}/{TEST_DAG_ID}",
+            params={"version_number": 0},
+            headers={"Accept": "application/json"},
+        )
+        assert response.status_code == 404
+        assert response.json() == {
+            "detail": f"The source code of the Dag {TEST_DAG_ID}, version_number 0 was not found"
+        }
+
+    @pytest.fixture
+    def colocated_unreadable_dag(self, session, test_dag):
+        """Insert a second ``DagModel`` sharing the requested Dag's source file."""
+        requested = session.scalar(select(DagModel).where(DagModel.dag_id == TEST_DAG_ID))
+        colocated = DagModel(
+            dag_id="other_dag_in_same_file",
+            fileloc=requested.fileloc,
+            relative_fileloc=requested.relative_fileloc,
+            bundle_name=requested.bundle_name,
+            is_paused=False,
+        )
+        session.add(colocated)
+        session.commit()
+        return colocated
+
+    @mock.patch("airflow.api_fastapi.core_api.routes.public.dag_sources.get_auth_manager")
+    def test_source_is_redacted_when_caller_cannot_read_all_dags_in_file(
+        self, mock_get_auth_manager, test_client, test_dag, colocated_unreadable_dag
+    ):
+        mock_get_auth_manager.return_value.get_authorized_dag_ids.return_value = {TEST_DAG_ID}
+
+        response: Response = test_client.get(
+            f"{API_PREFIX}/{TEST_DAG_ID}", headers={"Accept": "application/json"}
+        )
+
+        assert response.status_code == 200
+        assert response.json() == {
+            "content": REDACTED_SOURCE,
+            "dag_id": TEST_DAG_ID,
+            "version_number": 1,
+            "dag_display_name": TEST_DAG_DISPLAY_NAME,
+            "language": "python",
+        }
+        mock_get_auth_manager.return_value.get_authorized_dag_ids.assert_called_once_with(user=mock.ANY)
+
+    @mock.patch("airflow.api_fastapi.core_api.routes.public.dag_sources.get_auth_manager")
+    def test_source_is_returned_when_caller_can_read_all_dags_in_file(
+        self, mock_get_auth_manager, test_client, test_dag, colocated_unreadable_dag
+    ):
+        mock_get_auth_manager.return_value.get_authorized_dag_ids.return_value = {
+            TEST_DAG_ID,
+            colocated_unreadable_dag.dag_id,
+        }
+        dag_content = self._get_dag_file_code(test_dag.fileloc)
+
+        response: Response = test_client.get(
+            f"{API_PREFIX}/{TEST_DAG_ID}", headers={"Accept": "application/json"}
+        )
+
+        assert response.status_code == 200
+        assert response.json() == {
+            "content": dag_content,
+            "dag_id": TEST_DAG_ID,
+            "version_number": 1,
+            "dag_display_name": TEST_DAG_DISPLAY_NAME,
+            "language": "python",
+        }
